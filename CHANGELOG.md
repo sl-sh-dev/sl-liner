@@ -32,7 +32,10 @@ where it was buggy (noted below).
   chars that wrap early, prompts with wide chars (the prompt width was the
   number of graphemes), lines ending exactly at the right margin (works on
   terminals with and without deferred wrap), an empty prompt (the display
-  moved down a row on every key) and a long prompt.
+  moved down a row on every key) and a long prompt (also with a wide char
+  that wraps early in the prompt).  Control chars (`\x01`/`\x02` readline
+  style markers in a prompt, `\r`) have no width (unicode-width 0.2 gives them
+  a width of 1).
 - Enter while an autosuggestion was shown computed the layout with the
   autosuggestion but did not draw it, which could leave the cursor on the
   wrong row before the newline.
@@ -42,15 +45,26 @@ where it was buggy (noted below).
 - A carriage return in the buffer (e.g. from a pasted or loaded CRLF line) is
   no longer written to the terminal, it moved the cursor and broke the
   layout.
-- History search with a non-ASCII search term could panic while drawing.
-- `remove_codes` (prompt width) now handles all CSI final bytes and OSC
-  sequences terminated with ST.
+- History search with a non-ASCII search term could panic while drawing, and
+  a search started on a multi-line buffer broke the display (the newline is
+  now shown escaped in the search prompt).
+- `remove_codes` (prompt width) now handles all CSI final bytes, OSC
+  sequences terminated with ST and escapes like `ESC ( B` (from `tput sgr0`).
+- Accepting an autosuggestion whose first new char combines with the end of
+  the buffer (e.g. a decomposed accent, `Cafe` + `\u{301}`) inserted the whole
+  suggestion again.
+- Moving between history entries overwrote the kill/yank register, and undo
+  could go back to the text of the previous entry.
 - Multi-line history entries were split into one entry per line when the
   history file was loaded (#24).  See the history file format below.
 - Entries starting with `#` were dropped when the history file was loaded and
   an invalid UTF-8 line stopped loading the rest of the file.
 - `History::commit_to_file` wrote "throwaway" items to the file and left the
-  saved file size stale (causing an unneeded reload).
+  saved file size stale (causing an unneeded reload).  Reloading shared
+  history or clearing it after a throwaway left a stale throwaway count, so the
+  next push or commit dropped the newest real entry.
+- A `#<ctx>` line in a history file with CRLF line endings kept the `\r` in
+  the last context.
 - Vi: an esc sequence (e.g. `jk`, `Vi::set_esc_sequence`) in pasted text left
   insert mode (#16).  The sequence is now only recognized if no more input was
   already waiting when the first key was read.
@@ -58,10 +72,11 @@ where it was buggy (noted below).
   one and repeated the first key of the sequence, its first key was part of
   what `.` repeats, and undo after it removed the wrong text (the deletion was
   not recorded).  Accepting an autosuggestion between the two keys deleted the
-  last char of the suggestion.  It used the system clock (could panic if it went backwards)
-  instead of a monotonic clock.
+  last char of the suggestion, and replaying an insert with `.` or a count
+  could trigger it.  It used the system clock (could panic if it went
+  backwards) instead of a monotonic clock.
 - Vi: Ctrl-R (redo) in normal mode started a history search.  Ctrl-R is still
-  history search in insert mode.
+  history search in insert mode and continues a search in progress.
 - Undo/redo used the byte length of the text as a grapheme count, so undoing
   typed non-ASCII chars removed too much.  Undo/redo now use the byte offset
   of the change, so edits that merge or split graphemes (combining accents,
@@ -70,8 +85,9 @@ where it was buggy (noted below).
 - The newline inserted by Enter on a continued line (e.g. ending in `\`) is
   recorded for undo.
 - Emacs: Alt-Backspace did nothing (sl-console reports it as Backspace with
-  Alt), Alt-. (last argument) deleted the previous argument by display width
-  (wrong with wide chars).
+  Alt, or Alt-Ctrl-H where Backspace sends ^H), Alt-. (last argument) deleted
+  the previous argument by display width (wrong with wide chars) and after
+  other edits (Tab completion) deleted the wrong text.
 - `Buffer::last_arg` now returns the last whitespace separated word (it used
   Unicode word boundaries, so `cat /etc/hosts` gave `hosts` and CJK text one
   char).
@@ -83,6 +99,7 @@ where it was buggy (noted below).
 - `FilenameCompleter`: case insensitive completion did not work, a leading
   quote (`"some fi`) dropped the last char of the word and the quote was lost
   in the completions, completing `..` and absolute paths is more consistent.
+  Case insensitive matching applies to the last part of the path.
 - History navigation could panic (index out of range) when a shared history
   file was reloaded with fewer entries.
 - Several possible integer underflows (`grapheme_before(0)`, cursor movement,
@@ -104,10 +121,14 @@ as several entries, as before).  Existing history files are read as before.
   `Buffer::remove_keep_register()` were added.
 - `KeyMap::overrides_key()` (default `false`) lets a keymap handle keys that
   are otherwise shared bindings (Tab, Enter, Ctrl-R...).
+- `Editor::is_searching()` (incremental history search in progress).
 - `GraphemeIter` (returned by the `Buffer::range_graphemes*` methods) is now
   exported and implements `Clone`, `FusedIterator` and `size_hint`.
 - `Buffer::line_widths()` and `Buffer::line_width_until()` split on `\n` like
-  `Buffer::lines()` (text ending with a newline has a final empty line).
+  `Buffer::lines()` (text ending with a newline has a final empty line) and
+  give control chars no width.
+- `Buffer::append_buffer()` appends the rest of the other buffer by bytes when
+  it starts with this buffer, `Buffer::copy_buffer()` keeps the register.
 - `EmptyCompleter` is a unit struct.
 
 ### Other
@@ -117,7 +138,7 @@ as several entries, as before).  Existing history files are read as before.
 - The example no longer needs `regex`, its vi mode shows the `jk` esc sequence.
 - GitHub Actions now runs fmt, clippy, docs, an MSRV check and tests on Linux,
   macOS and Windows.
-- Many more tests (about 320, up from 258).
+- Many more tests (about 330, up from 258).
 
 ## 0.7.0 and earlier
 

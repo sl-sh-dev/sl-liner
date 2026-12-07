@@ -62,6 +62,8 @@ macro_rules! cur_buf_mut {
             Some(i) => {
                 if !$s.hist_buf_valid {
                     $s.hist_buf.copy_buffer(&$s.history[i].into());
+                    // Undo stays within this history entry.
+                    $s.hist_buf.clear_actions();
                     $s.hist_buf_valid = true;
                 }
                 &mut $s.hist_buf
@@ -144,6 +146,11 @@ impl<'a> Editor<'a> {
 
     fn is_search(&self) -> bool {
         self.reverse_search || self.forward_search
+    }
+
+    /// True during an incremental history search (Ctrl-R/Ctrl-S).
+    pub fn is_searching(&self) -> bool {
+        self.is_search()
     }
 
     fn clear_search(&mut self) {
@@ -808,11 +815,18 @@ impl<'a> Editor<'a> {
             };
             let prefix = self.prompt.prefix();
             let suffix = self.prompt.suffix();
+            // The prompt is a single line, show newlines in the search term
+            // escaped.
+            let term = self
+                .current_buffer()
+                .to_string()
+                .replace('\n', "\\n")
+                .replace('\r', "\\r");
             format!(
                 "{}(search)'{}{}{}` ({}/{}):{} ",
                 prefix,
                 color,
-                self.current_buffer(),
+                term,
                 color::Reset.fg_str(),
                 hplace,
                 self.history_subset_index.len(),
@@ -1389,5 +1403,46 @@ mod tests {
             ed.flip_case().unwrap();
         }
         assert_eq!(String::from(ed), "Ab1\u{c9}");
+    }
+
+    #[test]
+    fn test_search_prompt_single_line() {
+        // A search started on a multi-line buffer shows the newline escaped
+        // (the prompt is one line).
+        let mut out = Vec::new();
+        let mut history = History::new();
+        history.push("a\nb c").unwrap();
+        let mut buf = String::new();
+        let rules = DefaultEditorRules::default();
+        let mut ed = new_editor(&mut out, &mut history, &mut buf, &rules);
+        ed.insert_str_after_cursor("a\nb").unwrap();
+        ed.search(false).unwrap();
+        let prompt = ed.get_prompt();
+        assert!(!prompt.contains('\n'), "{:?}", prompt);
+        assert!(prompt.contains("a\\nb"), "{:?}", prompt);
+    }
+
+    #[test]
+    fn test_history_navigation_keeps_register_and_undo() {
+        let mut out = Vec::new();
+        let mut history = History::new();
+        history.push("one").unwrap();
+        history.push("two").unwrap();
+        let mut buf = String::new();
+        let rules = DefaultEditorRules::default();
+        let mut ed = new_editor(&mut out, &mut history, &mut buf, &rules);
+        ed.move_up().unwrap();
+        // Kill the entry then move to another one, the register is kept.
+        ed.move_cursor_to_start_of_line().unwrap();
+        ed.delete_all_after_cursor().unwrap();
+        ed.move_up().unwrap();
+        assert_eq!(ed.current_buffer().to_string(), "one");
+        // Undo does not go back to the previous entry.
+        assert_eq!(ed.undo(), None);
+        assert_eq!(ed.current_buffer().to_string(), "one");
+        // Paste the killed text.
+        ed.current_buffer_mut()
+            .insert_register_around_idx(3, 1, false);
+        assert_eq!(ed.current_buffer().to_string(), "onetwo");
     }
 }

@@ -1,5 +1,6 @@
 use sl_console::event::{Key, KeyCode, KeyMod};
 use std::io;
+use unicode_segmentation::UnicodeSegmentation;
 
 use crate::Editor;
 use crate::KeyMap;
@@ -25,8 +26,9 @@ use crate::cursor::CursorPosition;
 /// ```
 #[derive(Default, Clone)]
 pub struct Emacs {
-    /// History index and number of graphemes inserted by the last Alt-.
-    last_arg_fetch: Option<(usize, usize)>,
+    /// History index, the text inserted by the last Alt-. and the cursor
+    /// after inserting it.
+    last_arg_fetch: Option<(usize, String, usize)>,
 }
 
 impl Emacs {
@@ -62,7 +64,6 @@ impl Emacs {
         match c {
             '<' => ed.move_to_start_of_history(),
             '>' => ed.move_to_end_of_history(),
-            '\x7F' => ed.delete_word_before_cursor(true),
             'f' => emacs_move_word(ed, EmacsMoveDir::Right),
             'b' => emacs_move_word(ed, EmacsMoveDir::Left),
             'r' => {
@@ -80,9 +81,9 @@ impl Emacs {
             return Ok(());
         }
 
-        let history_index = match self.last_arg_fetch {
-            Some((0, _)) => return Ok(()),
-            Some((x, _)) => x - 1,
+        let history_index = match &self.last_arg_fetch {
+            Some((0, _, _)) => return Ok(()),
+            Some((x, _, _)) => *x - 1,
             None => ed
                 .current_history_location()
                 .unwrap_or(ed.history().len() - 1),
@@ -93,9 +94,14 @@ impl Emacs {
 
         // If did a last arg fetch just before this, we need to delete it so it can be replaced by
         // this last arg fetch.
-        if let Some((_, inserted)) = self.last_arg_fetch {
-            let pos = ed.cursor().saturating_sub(inserted);
-            ed.delete_until(pos)?;
+        // Only if it is still right before the cursor (keys handled outside the
+        // keymap, Tab completion for instance, do not reset it).
+        if let Some((_, inserted, end)) = &self.last_arg_fetch {
+            let num = inserted.as_str().graphemes(true).count();
+            let start = end.saturating_sub(num);
+            if ed.cursor() == *end && ed.current_buffer().range(start, *end) == inserted {
+                ed.delete_until(start)?;
+            }
         }
 
         // Actually insert it
@@ -105,9 +111,14 @@ impl Emacs {
             ed.insert_str_after_cursor(last_arg)?;
         }
         let inserted = ed.current_buffer().num_graphemes() - before;
+        let end = ed.cursor();
+        let text = ed
+            .current_buffer()
+            .range(end.saturating_sub(inserted), end)
+            .to_string();
 
         // Edit the index in case the user does a last arg fetch again.
-        self.last_arg_fetch = Some((history_index, inserted));
+        self.last_arg_fetch = Some((history_index, text, end));
 
         Ok(())
     }
@@ -125,7 +136,9 @@ impl KeyMap for Emacs {
         }
 
         match (key.code, key.mods) {
-            (KeyCode::Backspace, Some(KeyMod::Alt)) => ed.delete_word_before_cursor(true),
+            // Alt-Backspace (Alt-Ctrl-H on terminals where Backspace sends ^H).
+            (KeyCode::Backspace, Some(KeyMod::Alt))
+            | (KeyCode::Char('h'), Some(KeyMod::AltCtrl)) => ed.delete_word_before_cursor(true),
             (KeyCode::Char(c), key_mod) => match key_mod {
                 None => ed.insert_after_cursor(c),
                 Some(KeyMod::Alt) => self.handle_alt_key(c, ed),
@@ -567,5 +580,59 @@ mod tests {
             "{:?}",
             s
         );
+    }
+
+    #[test]
+    fn last_arg_fetch_after_other_edit() {
+        // Text added outside of the keymap (Tab completion) after an Alt-.
+        // means the next Alt-. does not delete the previous argument.
+        let mut out = Vec::new();
+        let mut history = History::new();
+        history.push("echo one").unwrap();
+        history.push("cat foo").unwrap();
+        let mut buf = String::with_capacity(512);
+        let rules = DefaultEditorRules::default();
+        let mut ed = Editor::new(
+            &mut out,
+            Prompt::from("prompt"),
+            None,
+            &mut history,
+            &mut buf,
+            &rules,
+        )
+        .unwrap();
+        let mut map = Emacs::new();
+        ed.insert_str_after_cursor("vi ").unwrap();
+        simulate_keys(&mut map, &mut ed, [alt('.')].iter());
+        assert_eq!(ed.current_buffer().to_string(), "vi foo");
+        ed.insert_str_after_cursor("bar.rs ").unwrap();
+        simulate_keys(&mut map, &mut ed, [alt('.')].iter());
+        assert_eq!(ed.current_buffer().to_string(), "vi foobar.rs one");
+    }
+
+    #[test]
+    fn alt_ctrl_h_deletes_word() {
+        // Alt-Backspace on terminals where Backspace sends ^H.
+        let mut out = Vec::new();
+        let mut history = History::new();
+        let mut buf = String::with_capacity(512);
+        let rules = DefaultEditorRules::default();
+        let mut ed = Editor::new(
+            &mut out,
+            Prompt::from("prompt"),
+            None,
+            &mut history,
+            &mut buf,
+            &rules,
+        )
+        .unwrap();
+        let mut map = Emacs::new();
+        ed.insert_str_after_cursor("one two").unwrap();
+        simulate_keys(
+            &mut map,
+            &mut ed,
+            [Key::new_mod(KeyCode::Char('h'), KeyMod::AltCtrl)].iter(),
+        );
+        assert_eq!(ed.current_buffer().to_string(), "one ");
     }
 }

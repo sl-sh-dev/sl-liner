@@ -20,7 +20,7 @@ pub(crate) struct Pos {
 /// Width of a grapheme for layout purposes.  A carriage return is not written
 /// (see show_lines) so it has no width.
 fn grapheme_width(g: &str) -> usize {
-    if g == "\r" { 0 } else { g.width() }
+    util::text_width(g)
 }
 
 /// A line to write to the terminal, carriage returns would move the cursor to
@@ -38,18 +38,6 @@ fn printable_line(line: &str) -> std::borrow::Cow<'_, str> {
 /// column).
 fn continuation_col(prompt_width: usize, width: usize) -> usize {
     prompt_width.min(width.saturating_sub(1))
-}
-
-/// Position after writing prompt_width columns from the start of a line.
-fn prompt_end(prompt_width: usize, width: usize) -> Pos {
-    if prompt_width == 0 {
-        Pos::default()
-    } else {
-        Pos {
-            row: (prompt_width - 1) / width,
-            col: (prompt_width - 1) % width + 1,
-        }
-    }
 }
 
 /// Where a grapheme of width gw starting at pos is drawn (it moves to the next
@@ -95,6 +83,8 @@ pub(crate) struct Metrics {
     end_pending_wrap: bool,
     /// Where the cursor needs to be.
     cursor: Pos,
+    /// Where the (last line of the) prompt ends.
+    prompt_end: Pos,
 }
 
 impl Metrics {
@@ -103,7 +93,14 @@ impl Metrics {
     pub(crate) fn from_text(prompt: &str, text: &str, cursor_idx: usize, width: usize) -> Self {
         let width = width.max(1);
         let prompt_width = util::last_prompt_line_width(prompt);
-        let mut pos = prompt_end(prompt_width, width);
+        // Lay the prompt out like text, a wide char that does not fit at the
+        // end of a row wraps early.
+        let prompt_end = advance(
+            Pos::default(),
+            &util::remove_codes(util::handle_prompt(prompt)),
+            width,
+        );
+        let mut pos = prompt_end;
         let mut cursor = None;
         for (i, g) in text.graphemes(true).enumerate() {
             if g == "\n" || g == "\r\n" {
@@ -146,6 +143,7 @@ impl Metrics {
             end: pos,
             end_pending_wrap,
             cursor: cursor.unwrap_or(pos),
+            prompt_end,
         }
     }
 
@@ -471,7 +469,7 @@ impl<'a> Terminal<'a> {
         // Lines after the buffer are all autosuggestion.
         let suggestion_after_buf = autosuggestion.is_some() && !buf.is_empty();
         let width = metrics.width;
-        let mut pos = prompt_end(metrics.prompt_width, width);
+        let mut pos = metrics.prompt_end;
 
         for (i, line) in lines.enumerate() {
             if i > 0 {
@@ -730,7 +728,7 @@ mod tests {
         let lines: Vec<&str> = out.split("\r\n").collect();
         assert_eq!(rows, lines.len(), "rows does not match output {:?}", out);
         for line in lines {
-            let w = util::remove_codes(line).width();
+            let w = util::text_width(&util::remove_codes(line));
             assert!(w < width, "line {:?} is {} wide (width {})", line, w, width);
         }
     }
@@ -921,5 +919,16 @@ mod tests {
         let text = format!("{}\u{200b}", "a".repeat(8));
         let m = Metrics::from_text("$ ", &text, 8, 10);
         assert_eq!(m.cursor, pos(1, 0));
+    }
+
+    #[test]
+    fn test_metrics_wrapped_prompt_wide_char() {
+        // A wide char in the prompt that does not fit at the end of the row
+        // wraps early (the prompt is not 10 columns per row).
+        let m = Metrics::from_text("\u{a7}abcdefgh\u{4e2d}>", "x", 1, 10);
+        assert_eq!(m.cursor, pos(1, 4));
+        // Readline style markers and colors in the prompt have no width.
+        let m = Metrics::from_text("\x01\x1b[31m\x02$\x01\x1b(B\x1b[m\x02 ", "", 0, 80);
+        assert_eq!(m.cursor, pos(0, 2));
     }
 }

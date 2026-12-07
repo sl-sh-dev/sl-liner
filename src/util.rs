@@ -4,7 +4,13 @@ use unicode_width::UnicodeWidthStr;
 /// Display width of the last line of a prompt (escape sequences do not count).
 pub fn last_prompt_line_width<S: AsRef<str>>(s: S) -> usize {
     let last_prompt_line = handle_prompt(s.as_ref());
-    remove_codes(last_prompt_line).width()
+    text_width(&remove_codes(last_prompt_line))
+}
+
+/// Display width of text, control characters (that do not move the cursor
+/// right, \r, readline style \x01/\x02 markers...) have no width.
+pub fn text_width(text: &str) -> usize {
+    text.split(char::is_control).map(|s| s.width()).sum()
 }
 
 pub fn find_longest_common_prefix<T: Clone + Eq>(among: &[Vec<T>]) -> Option<Vec<T>> {
@@ -23,6 +29,7 @@ pub fn find_longest_common_prefix<T: Clone + Eq>(among: &[Vec<T>]) -> Option<Vec
 enum AnsiState {
     Norm,
     Esc,
+    EscIntermediate,
     Csi,
     Osc,
     OscEsc,
@@ -44,8 +51,12 @@ pub fn remove_codes(input: &str) -> Cow<'_, str> {
                 AnsiState::Esc => match c {
                     '[' => s = AnsiState::Csi,
                     ']' => s = AnsiState::Osc,
+                    // ESC ( B (from tput sgr0) and the like.
+                    '\x20'..='\x2F' => s = AnsiState::EscIntermediate,
                     _ => s = AnsiState::Norm,
                 },
+                AnsiState::EscIntermediate if ('\x20'..='\x2F').contains(&c) => {}
+                AnsiState::EscIntermediate => s = AnsiState::Norm,
                 // A CSI sequence ends with a byte in 0x40..=0x7E.
                 AnsiState::Csi if ('\x40'..='\x7E').contains(&c) => s = AnsiState::Norm,
                 AnsiState::Csi => {}
@@ -130,5 +141,14 @@ mod tests {
         );
         assert_eq!(None, find_longest_common_prefix(&[v("abc"), v("xbc")]));
         assert_eq!(None, find_longest_common_prefix(&[v("abc"), v("")]));
+    }
+
+    #[test]
+    fn test_text_width_and_escapes() {
+        assert_eq!(remove_codes("\x1b(B\x1b[m$ "), "$ ");
+        assert_eq!(remove_codes("\x1b(Bx"), "x");
+        assert_eq!(text_width("a\x01b\rc"), 3);
+        assert_eq!(text_width("\u{4e2d}a"), 3);
+        assert_eq!(last_prompt_line_width("\x01\x1b[1m\x02> "), 2);
     }
 }

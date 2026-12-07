@@ -2,7 +2,6 @@ use crate::grapheme_iter::GraphemeIter;
 use std::fmt;
 use std::io::{self, Write};
 use unicode_segmentation::UnicodeSegmentation;
-use unicode_width::UnicodeWidthStr;
 
 /// A modification performed on a `Buffer`. These are used for the purpose of undo/redo.
 #[derive(Debug, Clone)]
@@ -436,14 +435,27 @@ impl Buffer {
         self.push_action(act, byte);
     }
 
+    /// If other starts with this buffer (an autosuggestion for instance)
+    /// append the rest of other, otherwise append all of other.  Returns the
+    /// number of graphemes added.
     pub fn append_buffer(&mut self, other: &Buffer) -> usize {
-        let start = self.num_graphemes();
-        let other_data_offset = other.grapheme_indices.get(start).map_or(0, |o| *o);
-        self.insert_str(start, &other.data[other_data_offset..])
+        // Compare bytes, the last grapheme of this buffer can merge with the
+        // rest (a combining accent for instance).
+        let rest = other
+            .data
+            .strip_prefix(self.data.as_str())
+            .unwrap_or(&other.data);
+        if rest.is_empty() {
+            return 0;
+        }
+        let rest = rest.to_string();
+        self.insert_str(self.num_graphemes(), &rest)
     }
 
+    /// Replace the contents of this buffer with other (recorded for undo, the
+    /// register is not changed).
     pub fn copy_buffer(&mut self, other: &Buffer) -> usize {
-        self.remove(0, self.curr_num_graphemes);
+        self.remove_keep_register(0, self.curr_num_graphemes);
         self.insert_str(0, &other.data)
     }
 
@@ -480,12 +492,12 @@ impl Buffer {
         self.range_graphemes(0, until)
             .slice()
             .split('\n')
-            .map(|line| line.width())
+            .map(crate::util::text_width)
     }
 
     /// Display width of each line (split on '\n' like [`Buffer::lines`]).
     pub fn line_widths(&self) -> impl Iterator<Item = usize> + '_ {
-        self.lines().map(|line| line.width())
+        self.lines().map(crate::util::text_width)
     }
 
     pub fn truncate(&mut self, num: usize) {
@@ -1091,5 +1103,33 @@ mod tests {
         assert_eq!(buf.to_string(), "ab\u{1f1fa}\u{1f1f8}");
         assert_eq!(buf.undo(), Some(3));
         assert_eq!(buf.to_string(), "ab\u{1f1fa}x\u{1f1f8}");
+    }
+
+    #[test]
+    fn test_append_buffer_merging() {
+        // A decomposed accent after the buffer merges with its last grapheme.
+        let mut buf = Buffer::from("cd Cafe");
+        buf.append_buffer(&Buffer::from("cd Cafe\u{301}"));
+        assert_eq!(buf.to_string(), "cd Cafe\u{301}");
+        let mut buf = Buffer::from("cafe");
+        buf.append_buffer(&Buffer::from("cafe\u{301} au lait"));
+        assert_eq!(buf.to_string(), "cafe\u{301} au lait");
+        // Same content appends nothing.
+        let mut buf = Buffer::from("abc");
+        assert_eq!(buf.append_buffer(&Buffer::from("abc")), 0);
+        assert_eq!(buf.to_string(), "abc");
+        // Not a continuation, append all of it.
+        assert_eq!(buf.append_buffer(&Buffer::from("ab")), 2);
+        assert_eq!(buf.to_string(), "abcab");
+    }
+
+    #[test]
+    fn test_copy_buffer_keeps_register() {
+        let mut buf = Buffer::from("one two");
+        buf.remove(3, 7);
+        buf.copy_buffer(&Buffer::from("other"));
+        assert_eq!(buf.to_string(), "other");
+        buf.insert_register_around_idx(5, 1, false);
+        assert_eq!(buf.to_string(), "other two");
     }
 }

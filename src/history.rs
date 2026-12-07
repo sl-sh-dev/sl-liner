@@ -109,6 +109,7 @@ impl History {
     /// Clears out the history.
     pub fn clear_history(&mut self) {
         self.buffers.clear();
+        self.throwaways = 0;
     }
 
     /// Loads the history file from the saved path and appends it to the end of the history if append
@@ -152,6 +153,14 @@ impl History {
         }
         if new_length != length {
             let mut dups: HashMap<String, (usize, Option<Vec<String>>)> = HashMap::new();
+            // Throwaway items are at the end, keep them there (and out of the
+            // local items).
+            let mut throwaway_items = Vec::with_capacity(self.throwaways);
+            for _ in 0..self.throwaways {
+                if let Some(item) = self.buffers.pop_back() {
+                    throwaway_items.push(item);
+                }
+            }
             let local_buffers: Option<Vec<HistoryItem>> = if !append && self.local_share > 0 {
                 let mut local_buffers = Vec::with_capacity(self.local_share);
                 let mut i = 0;
@@ -167,9 +176,9 @@ impl History {
                 None
             };
             if !append {
-                self.clear_history();
+                self.buffers.clear();
             }
-            self.load_buffers(&path, &mut dups)?;
+            let loaded = self.load_buffers(&path, &mut dups);
             // Put any locally added history on "top" and take care of context.
             if let Some(mut local_buffers) = local_buffers {
                 while let Some(buf) = local_buffers.pop() {
@@ -189,6 +198,13 @@ impl History {
                 }
             });
             self.truncate();
+            // Throwaways go back on top (not de-duplicated or counted for
+            // truncation, push removes them).
+            self.throwaways = throwaway_items.len();
+            while let Some(item) = throwaway_items.pop() {
+                self.buffers.push_back(item);
+            }
+            loaded?;
         }
         Ok(new_length)
     }
@@ -229,6 +245,7 @@ impl History {
         let mut context: Option<Vec<String>> = None;
         while let Some(mut line) = next_line() {
             if let Some(ctx) = line.strip_prefix(CONTEXT_HEADER) {
+                let ctx = ctx.strip_suffix('\r').unwrap_or(ctx);
                 if !ctx.is_empty() {
                     let mut cvec: Vec<String> = ctx.split(':').map(|c| c.to_string()).collect();
                     if cvec.len() > self.max_contexts {

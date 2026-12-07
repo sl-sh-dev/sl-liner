@@ -250,7 +250,9 @@ mod tests {
             complete(&mut c, "FOO"),
             vec!["Foo.md", "foo.txt", "foobar.rs"]
         );
-        assert_eq!(complete(&mut c, "SUBDIR/IN"), vec!["SUBDIR/inner.txt"]);
+        // Only the last part is matched ignoring case (the directory is used
+        // as typed, it would only be found on a case insensitive filesystem).
+        assert_eq!(complete(&mut c, "subdir/IN"), vec!["subdir/inner.txt"]);
         let mut c = FilenameCompleter::new(Some(&dir.0));
         assert_eq!(complete(&mut c, "Foo"), vec!["Foo.md"]);
     }

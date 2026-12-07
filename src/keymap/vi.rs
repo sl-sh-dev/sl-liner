@@ -422,6 +422,8 @@ pub struct Vi {
     esc_sequence: Option<(char, char, u32)>,
     // When the first key of the esc sequence was typed (if it was the last key).
     esc_sequence_start: Option<Instant>,
+    // Replaying keys (repeat or a count), not typed.
+    replaying: bool,
     keyword_rule: Box<dyn ViKeywordRule>,
     normal_prompt_prefix: Option<String>,
     normal_prompt_suffix: Option<String>,
@@ -445,6 +447,7 @@ impl Default for Vi {
             last_char_movement: None,
             esc_sequence: None,
             esc_sequence_start: None,
+            replaying: false,
             keyword_rule: Box::new(DefaultViKeywordRule::new()),
             normal_prompt_prefix: None,
             normal_prompt_suffix: None,
@@ -651,13 +654,23 @@ impl Vi {
     fn repeat<'a>(&mut self, ed: &mut Editor<'a>) -> io::Result<()> {
         self.last_count = self.count;
         let keys = mem::take(&mut self.last_command);
+        let was_replaying = mem::replace(&mut self.replaying, true);
+        let res = self.replay(&keys, ed);
+        self.replaying = was_replaying;
 
+        // restore the last command
+        self.last_command = keys;
+
+        res
+    }
+
+    fn replay<'a>(&mut self, keys: &[Key], ed: &mut Editor<'a>) -> io::Result<()> {
         if let Some(insert_key) = self.last_insert {
             // enter insert mode if necessary
             self.handle_key_core(insert_key, ed)?;
         }
 
-        for k in &keys {
+        for k in keys {
             self.handle_key_core(*k, ed)?;
         }
 
@@ -665,9 +678,6 @@ impl Vi {
             // leave insert mode
             self.handle_key_core(Key::new(KeyCode::Esc), ed)?;
         }
-
-        // restore the last command
-        self.last_command = keys;
 
         Ok(())
     }
@@ -703,12 +713,19 @@ impl Vi {
                 // perform any repeats
                 if self.count > 0 {
                     self.last_count = self.count;
-                    for _ in 1..self.count {
+                    let was_replaying = mem::replace(&mut self.replaying, true);
+                    let mut res = Ok(());
+                    'repeat: for _ in 1..self.count {
                         let keys = mem::take(&mut self.last_command);
                         for k in keys {
-                            self.handle_key_core(k, ed)?;
+                            res = self.handle_key_core(k, ed);
+                            if res.is_err() {
+                                break 'repeat;
+                            }
                         }
                     }
+                    self.replaying = was_replaying;
+                    res?;
                     self.count = 0;
                 }
                 // cursor moves to the left when switching from insert to normal mode
@@ -750,6 +767,7 @@ impl Vi {
                     if let Some((s1, _, _)) = self.esc_sequence
                         && c == s1
                         && !ed.is_input_pending()
+                        && !self.replaying
                     {
                         self.esc_sequence_start = Some(now);
                     }
@@ -1685,9 +1703,12 @@ impl Vi {
 }
 
 impl KeyMap for Vi {
-    fn overrides_key(&self, key: Key) -> bool {
-        // Ctrl-R is redo in normal mode (history search in insert mode).
-        key == Key::new_mod(KeyCode::Char('r'), KeyMod::Ctrl) && self.mode() == Mode::Normal
+    fn overrides_key(&self, key: Key, editor: &Editor<'_>) -> bool {
+        // Ctrl-R is redo in normal mode (history search in insert mode or to
+        // continue a search).
+        key == Key::new_mod(KeyCode::Char('r'), KeyMod::Ctrl)
+            && self.mode() == Mode::Normal
+            && !editor.is_searching()
     }
 
     fn handle_key_core<'a>(&mut self, key: Key, ed: &mut Editor<'a>) -> io::Result<()> {
@@ -8551,5 +8572,63 @@ mod tests {
         simulate_key_codes(&mut map, &mut ed, chars("k").iter());
         assert_eq!(map.mode(), Mode::Insert);
         assert_eq!(ed.current_buffer().to_string(), "abjXYZk");
+    }
+
+    #[test]
+    fn vi_esc_sequence_not_in_replay() {
+        // Repeating an insert containing a pasted jk replays it, the replayed
+        // keys are not typed so jk is not the esc sequence.
+        with_vi_esc_seq(|map, ed| {
+            ed.set_input_pending(true);
+            simulate_key_codes(map, ed, chars("ajkb").iter());
+            ed.set_input_pending(false);
+            simulate_key_codes(map, ed, [KeyCode::Esc].iter());
+            simulate_key_codes(map, ed, chars(".").iter());
+            assert_eq!(map.mode(), Mode::Normal);
+            assert_eq!(ed.current_buffer().to_string(), "ajkajkbb");
+        });
+        // Same with a count.
+        with_vi_esc_seq(|map, ed| {
+            simulate_key_codes(map, ed, [KeyCode::Esc].iter());
+            simulate_key_codes(map, ed, chars("3i").iter());
+            ed.set_input_pending(true);
+            simulate_key_codes(map, ed, chars("j").iter());
+            ed.set_input_pending(false);
+            simulate_key_codes(map, ed, chars("k").iter());
+            simulate_key_codes(map, ed, [KeyCode::Esc].iter());
+            assert_eq!(map.mode(), Mode::Normal);
+            assert_eq!(ed.current_buffer().to_string(), "jkjkjk");
+        });
+    }
+
+    #[test]
+    fn vi_ctrl_r_continues_search() {
+        // Ctrl-R after Esc during a history search goes to the next match (it
+        // is redo in normal mode otherwise).
+        let mut history = History::new();
+        history.push("ab one").unwrap();
+        history.push("ab two").unwrap();
+        let mut out = Vec::new();
+        let mut buf = String::with_capacity(512);
+        let rules = DefaultEditorRules::default();
+        let mut ed = Editor::new(
+            &mut out,
+            Prompt::from("prompt"),
+            None,
+            &mut history,
+            &mut buf,
+            &rules,
+        )
+        .unwrap();
+        let mut map = Vi::new();
+        map.init(&mut ed);
+        let ctrl_r = Key::new_mod(KeyCode::Char('r'), KeyMod::Ctrl);
+        simulate_keys(&mut map, &mut ed, [ctrl_r].iter());
+        simulate_key_codes(&mut map, &mut ed, chars("ab").iter());
+        simulate_key_codes(&mut map, &mut ed, [KeyCode::Esc].iter());
+        assert!(ed.is_searching());
+        simulate_keys(&mut map, &mut ed, [ctrl_r].iter());
+        assert!(ed.handle_newline().unwrap());
+        assert_eq!(String::from(ed), "ab one");
     }
 }

@@ -19,7 +19,7 @@ pub trait KeyMap {
     /// Return true to have key go to [`KeyMap::handle_key_core`] instead of
     /// the shared bindings (except for Ctrl-C and Ctrl-D, which always work).
     /// For instance Vi uses Ctrl-R for redo in normal mode.
-    fn overrides_key(&self, _key: Key) -> bool {
+    fn overrides_key(&self, _key: Key, _editor: &Editor<'_>) -> bool {
         false
     }
 
@@ -52,7 +52,7 @@ pub trait KeyMap {
                 let _ = editor.finish_line();
                 return Err(io::Error::new(ErrorKind::UnexpectedEof, "ctrl-d"));
             }
-            _ if self.overrides_key(key) => {
+            _ if self.overrides_key(key, editor) => {
                 self.handle_key_core(key, editor)?;
                 editor.skip_completions_hint();
             }

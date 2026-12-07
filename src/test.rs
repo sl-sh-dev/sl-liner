@@ -415,3 +415,48 @@ fn test_history_dedup_and_search() {
     assert!(h.commit_to_file().is_err());
     assert!(h.load_history(false).is_err());
 }
+
+#[test]
+fn test_history_throwaway_reload() {
+    // A throwaway survives a reload of shared history and the real entries
+    // are all committed (a stale throwaway count dropped the newest one).
+    let tmp = TempFile::new("throwaway_reload");
+    let mut a = History::new();
+    a.set_file_name_and_load_history(&tmp.0).unwrap();
+    let mut b = History::new();
+    b.set_file_name_and_load_history(&tmp.0).unwrap();
+    b.push("one").unwrap();
+    b.push("two").unwrap();
+    a.push_throwaway("bad").unwrap();
+    a.load_history(false).unwrap();
+    assert_eq!(a.len(), 3);
+    assert_eq!(&a[1], "two");
+    assert_eq!(&a[2], "bad");
+    a.commit_to_file().unwrap();
+    let mut c = History::new();
+    c.set_file_name_and_load_history(&tmp.0).unwrap();
+    assert_eq!(c.len(), 2);
+    assert_eq!(&c[1], "two");
+    // The next push still removes the throwaway.
+    a.push("three").unwrap();
+    assert_eq!(a.len(), 3);
+    assert_eq!(&a[2], "three");
+    // Clearing resets it.
+    a.push_throwaway("bad").unwrap();
+    a.clear_history();
+    a.push("x").unwrap();
+    assert_eq!(a.len(), 1);
+}
+
+#[test]
+fn test_history_crlf_context() {
+    let tmp = TempFile::new("crlf_ctx");
+    fs::write(&tmp.0, "#<ctx>a:b\r\none\r\n").unwrap();
+    let mut h = History::new();
+    h.set_file_name_and_load_history(&tmp.0).unwrap();
+    assert_eq!(&h[0], "one");
+    assert_eq!(
+        h.get_context(0),
+        &Some(vec!["a".to_string(), "b".to_string()])
+    );
+}
