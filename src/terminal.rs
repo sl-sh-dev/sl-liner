@@ -357,7 +357,6 @@ impl Clip {
     }
 }
 
-/// Length of the escape sequence s starts with (CSI, OSC or ESC + one char).
 fn fmt_io_err(err: std::fmt::Error) -> io::Error {
     io::Error::other(err.to_string())
 }

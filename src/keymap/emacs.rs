@@ -2,6 +2,7 @@ use sl_console::event::{Key, KeyCode, KeyMod};
 use std::io;
 use unicode_segmentation::UnicodeSegmentation;
 
+use crate::Completer;
 use crate::Editor;
 use crate::KeyMap;
 use crate::buffer::Buffer;
@@ -127,6 +128,19 @@ impl Emacs {
 impl KeyMap for Emacs {
     fn init<'a>(&mut self, _ed: &mut Editor<'a>) {
         self.last_arg_fetch = None;
+    }
+
+    fn handle_paste<'a>(
+        &mut self,
+        text: &str,
+        ed: &mut Editor<'a>,
+        _handler: &mut dyn Completer,
+    ) -> io::Result<()> {
+        // Like a typed key a paste ends an Alt-. sequence.
+        self.last_arg_fetch = None;
+        ed.skip_completions_hint();
+        ed.insert_pasted(text)?;
+        ed.flush()
     }
 
     fn handle_key_core<'a>(&mut self, key: Key, ed: &mut Editor<'a>) -> io::Result<()> {

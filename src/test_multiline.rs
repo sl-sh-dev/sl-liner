@@ -135,7 +135,8 @@ fn alt_f_b_across_newline() {
 
 #[test]
 fn words_split_on_whitespace() {
-    let words = |s| crate::divide_words_by_space(&crate::Buffer::from(s));
+    // Unix rules (a backslash escapes a space).
+    let words = |s| crate::editor_rules::divide_words(&crate::Buffer::from(s), false);
     assert_eq!(words("a\nb\tc d"), vec![(0, 1), (2, 3), (4, 5), (6, 7)]);
     // An escaped space is part of the word, an escaped newline is not.
     assert_eq!(words("Some\\ Dir x"), vec![(0, 9), (10, 11)]);
@@ -1581,4 +1582,30 @@ mod vi_lines4 {
         typ(&mut m2, &mut ed2, "d2w");
         assert_eq!(ed2.current_buffer().to_string(), "\n  c d");
     }
+}
+
+#[test]
+fn emacs_paste_ends_last_arg() {
+    editor!(ed, ["a b1", "c d2"]);
+    let mut m = keymap::Emacs::new();
+    keys(&mut m, &mut ed, &[alt('.')]);
+    m.handle_paste(" x ", &mut ed, &mut NoComp).unwrap();
+    keys(&mut m, &mut ed, &[alt('.')]);
+    assert_eq!(ed.current_buffer().to_string(), "d2 x d2");
+}
+
+#[test]
+fn no_hidden_completion_list() {
+    // A 2 row terminal and a clipped line: no room for a completion list, it
+    // is not kept (Enter is not used up closing it).
+    crate::util::TEST_TERMINAL_SIZE.with(|s| s.set(Some((5, 2))));
+    editor!(ed, NO_HISTORY);
+    let mut m = keymap::Emacs::new();
+    ed.insert_pasted("ab\nc\nd").unwrap();
+    let mut c = BasicCompleter::new(vec!["dx", "dy"]);
+    m.handle_key(Key::new(KeyCode::Char('\t')), &mut ed, &mut c)
+        .unwrap();
+    let done = m.handle_key(enter(), &mut ed, &mut NoComp).unwrap();
+    crate::util::TEST_TERMINAL_SIZE.with(|s| s.set(None));
+    assert!(done);
 }

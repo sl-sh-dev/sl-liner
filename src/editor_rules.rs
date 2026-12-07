@@ -42,8 +42,9 @@ pub trait WordDivideRule {
 /// Default WordDivideRule implementation: words are separated by whitespace
 /// (spaces, tabs, newlines), a space escaped with a backslash is part of a
 /// word.  On Windows a backslash is a path separator (not an escape) and
-/// spaces in double quotes are part of a word (`"Some Dir\`, as the
-/// filename completer inserts it).
+/// spaces and tabs in quotes (`"` or `'`) are part of a word (`"Some Dir\`,
+/// as the filename completer inserts it), a quote ends at the end of the
+/// line.
 pub fn divide_words_by_space(buf: &Buffer) -> Vec<(usize, usize)> {
     divide_words(buf, cfg!(windows))
 }
@@ -55,11 +56,12 @@ pub(crate) fn divide_words(buf: &Buffer, windows: bool) -> Vec<(usize, usize)> {
 
     let mut word_start = None;
     let mut escaped = false;
-    let mut quoted = false;
+    let mut quote: Option<&str> = None;
 
     for (i, g) in buf.range_graphemes_all().enumerate() {
         let is_space = !g.is_empty() && g.chars().all(char::is_whitespace);
-        let separator = is_space && !(escaped && g == " ") && !(quoted && g == " ");
+        let is_newline = is_space && g != " " && g != "\t";
+        let separator = is_space && !(escaped && g == " ") && (quote.is_none() || is_newline);
         if separator {
             if let Some(start) = word_start.take() {
                 res.push((start, i));
@@ -68,11 +70,12 @@ pub(crate) fn divide_words(buf: &Buffer, windows: bool) -> Vec<(usize, usize)> {
             word_start = Some(i);
         }
         if windows {
-            if g == "\"" {
-                quoted = !quoted;
-            } else if is_space && g != " " {
+            match quote {
+                None if g == "\"" || g == "'" => quote = Some(g),
+                Some(q) if g == q => quote = None,
                 // A quote does not continue on the next line.
-                quoted = false;
+                Some(_) if is_newline => quote = None,
+                _ => {}
             }
         } else {
             // A backslash escapes the next grapheme (\\ is an escaped
@@ -203,5 +206,12 @@ mod tests {
         );
         // An unclosed quote ends at the end of the line.
         assert_eq!(words("\"a b\nc d", true), ["\"a b", "c", "d"]);
+        // A tab in quotes, single quotes, the other quote in quotes.
+        assert_eq!(
+            words("cmd \"a\tb\" \"c d\" e", true),
+            ["cmd", "\"a\tb\"", "\"c d\"", "e"]
+        );
+        assert_eq!(words("cd 'Some Dir\\", true), ["cd", "'Some Dir\\"]);
+        assert_eq!(words("\"it's x\" y", true), ["\"it's x\"", "y"]);
     }
 }

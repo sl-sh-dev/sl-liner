@@ -679,7 +679,9 @@ impl<'a> Editor<'a> {
     pub fn insert_pasted(&mut self, text: &str) -> io::Result<()> {
         let text = util::clean_paste(text);
         if text.is_empty() {
-            return Ok(());
+            // Nothing to insert, the display may still change (a completion
+            // list closed by the paste).
+            return self.display_term();
         }
         self.insert_str_after_cursor(&text)
     }
@@ -1075,6 +1077,11 @@ impl<'a> Editor<'a> {
             // The line is clipped, it needs two rows (one spare, see
             // Terminal::display).
             max_completion_rows = term_rows.saturating_sub(2);
+        }
+        if max_completion_rows == 0 {
+            // No room to show a completion list, do not keep a hidden one
+            // (Tab would cycle through it unseen and Enter close it).
+            self.show_completions_hint = None;
         }
         let completion_lines = self
             .term
