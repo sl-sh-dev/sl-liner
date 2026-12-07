@@ -142,7 +142,10 @@ where it was buggy (noted below).
   typed (`\` if none) instead of always `/`, a backslash is not taken as an
   escape (it is a separator) and completions with spaces start with a `"`
   instead of escaping the spaces, and `FilenameCompleter::new` is case
-  insensitive.
+  insensitive.  The default word divider agrees on Windows: a backslash is
+  not an escape (a space after a completed `subdir\` starts a new word) and
+  spaces in double quotes are part of a word (Tab after `"Some Dir\`
+  continues the completion).
 - Words (completion, Ctrl-W, Alt-f/Alt-b, `divide_words_by_space`) are
   separated by any whitespace, newlines and tabs were part of a word: Tab on
   the second line of a buffer completed `x\npri` (and could delete the

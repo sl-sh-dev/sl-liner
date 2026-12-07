@@ -41,16 +41,25 @@ pub trait WordDivideRule {
 
 /// Default WordDivideRule implementation: words are separated by whitespace
 /// (spaces, tabs, newlines), a space escaped with a backslash is part of a
-/// word.
+/// word.  On Windows a backslash is a path separator (not an escape) and
+/// spaces in double quotes are part of a word (`"Some Dir\`, as the
+/// filename completer inserts it).
 pub fn divide_words_by_space(buf: &Buffer) -> Vec<(usize, usize)> {
+    divide_words(buf, cfg!(windows))
+}
+
+/// Split buf into words on whitespace, windows selects Windows conventions
+/// (see [`divide_words_by_space`]).
+pub(crate) fn divide_words(buf: &Buffer, windows: bool) -> Vec<(usize, usize)> {
     let mut res = Vec::new();
 
     let mut word_start = None;
     let mut escaped = false;
+    let mut quoted = false;
 
     for (i, g) in buf.range_graphemes_all().enumerate() {
         let is_space = !g.is_empty() && g.chars().all(char::is_whitespace);
-        let separator = is_space && !(escaped && g == " ");
+        let separator = is_space && !(escaped && g == " ") && !(quoted && g == " ");
         if separator {
             if let Some(start) = word_start.take() {
                 res.push((start, i));
@@ -58,8 +67,18 @@ pub fn divide_words_by_space(buf: &Buffer) -> Vec<(usize, usize)> {
         } else if word_start.is_none() {
             word_start = Some(i);
         }
-        // A backslash escapes the next grapheme (\\ is an escaped backslash).
-        escaped = g == "\\" && !escaped;
+        if windows {
+            if g == "\"" {
+                quoted = !quoted;
+            } else if is_space && g != " " {
+                // A quote does not continue on the next line.
+                quoted = false;
+            }
+        } else {
+            // A backslash escapes the next grapheme (\\ is an escaped
+            // backslash).
+            escaped = g == "\\" && !escaped;
+        }
     }
 
     if let Some(start) = word_start {
@@ -147,5 +166,42 @@ where
 {
     fn divide_words(&self, buf: &Buffer) -> Vec<(usize, usize)> {
         self.word_divider_rule.divide_words(buf)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn words(s: &str, windows: bool) -> Vec<String> {
+        let buf = Buffer::from(s);
+        divide_words(&buf, windows)
+            .into_iter()
+            .map(|(a, b)| buf.range(a, b).to_string())
+            .collect()
+    }
+
+    #[test]
+    fn unix_words() {
+        assert_eq!(words(" ls  -l\ta\nb ", false), ["ls", "-l", "a", "b"]);
+        assert_eq!(words("cd my\\ dir x", false), ["cd", "my\\ dir", "x"]);
+        // only a space is escaped (\ then a newline continues the line)
+        assert_eq!(words("ls \\\nb", false), ["ls", "\\", "b"]);
+        assert_eq!(words("a\\\\ b", false), ["a\\\\", "b"]);
+        // quotes do not group
+        assert_eq!(words("echo \"a b", false), ["echo", "\"a", "b"]);
+    }
+
+    #[test]
+    fn windows_words() {
+        // A directory completion ends with \, a space after it ends the word.
+        assert_eq!(words("cd subdir\\ ", true), ["cd", "subdir\\"]);
+        assert_eq!(words("cd \"Some Dir\\", true), ["cd", "\"Some Dir\\"]);
+        assert_eq!(
+            words("copy \"a b\\c d\" e", true),
+            ["copy", "\"a b\\c d\"", "e"]
+        );
+        // An unclosed quote ends at the end of the line.
+        assert_eq!(words("\"a b\nc d", true), ["\"a b", "c", "d"]);
     }
 }
