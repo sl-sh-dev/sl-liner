@@ -19,6 +19,7 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) and the [CHANGELOG](CHANGELOG.md).
 - [x] Basic and filename completions
 - [x] Incremental history search (Ctrl-R/Ctrl-S)
 - [x] Syntax highlighting with a callback
+- [x] Bracketed paste (pasted text is not taken as commands)
 - [ ] Remappable keybindings
 
 The minimum supported Rust version is 1.97.

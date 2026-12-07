@@ -66,8 +66,11 @@ where it was buggy (noted below).
 - A `#<ctx>` line in a history file with CRLF line endings kept the `\r` in
   the last context.
 - Vi: an esc sequence (e.g. `jk`, `Vi::set_esc_sequence`) in pasted text left
-  insert mode (#16).  The sequence is now only recognized if no more input was
-  already waiting when the first key was read.
+  insert mode (#16).  `Context` now turns on bracketed paste while reading a
+  line, so the terminal marks pasted text.  Until the terminal has shown it
+  supports bracketed paste (by sending a paste) the sequence is only
+  recognized if no more input was already waiting when the first key was
+  read, after that typed keys that arrive together (a slow link) still work.
 - Vi: the esc sequence with a count (`3ijk`) deleted count chars instead of
   one and repeated the first key of the sequence, its first key was part of
   what `.` repeats, and undo after it removed the wrong text (the deletion was
@@ -119,6 +122,7 @@ as several entries, as before).  Existing history files are read as before.
 - `Editor::finish_line()`, `Editor::set_input_pending()`,
   `Editor::is_input_pending()`, `Editor::delete_until_keep_register()` and
   `Buffer::remove_keep_register()` were added.
+- `Context::set_bracketed_paste()` (on by default).
 - `KeyMap::overrides_key()` (default `false`) lets a keymap handle keys that
   are otherwise shared bindings (Tab, Enter, Ctrl-R...).
 - `Editor::is_searching()` (incremental history search in progress).

@@ -1,6 +1,8 @@
-use std::io;
+use std::io::{self, Write};
 use std::time;
 
+use sl_console::event::Event;
+use sl_console::input::{DisableBracketedPaste, EnableBracketedPaste};
 use sl_console::*;
 
 use super::*;
@@ -14,6 +16,64 @@ pub struct Context {
     buf: String,
     handler: Box<dyn Completer>,
     keymap: Box<dyn KeyMap>,
+    bracketed_paste: bool,
+    paste: PasteState,
+}
+
+/// Tracks bracketed paste to tell pasted text from typed keys.
+#[derive(Debug, Default, Clone, Copy)]
+struct PasteState {
+    /// Between a paste start and end.
+    in_paste: bool,
+    /// The terminal reported a paste, it supports bracketed paste.
+    supported: bool,
+}
+
+impl PasteState {
+    /// Update for a paste event, returns false if it was not one.
+    fn on_event(&mut self, event: &Event) -> bool {
+        match event {
+            Event::PasteStart => {
+                self.in_paste = true;
+                self.supported = true;
+                true
+            }
+            Event::PasteEnd => {
+                self.in_paste = false;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Is the key just read part of pasted text (or followed by more input
+    /// that is already waiting)?  Without bracketed paste (or before the
+    /// terminal has shown it supports it) input already waiting is taken as
+    /// pasted, otherwise only text between paste start and end is pasted so
+    /// typed keys that arrive together (a slow link) are still typed.
+    fn input_pending(&self, poll: impl FnOnce() -> bool) -> bool {
+        self.in_paste || (!self.supported && poll())
+    }
+}
+
+/// Bracketed paste is on while this exists.
+struct BracketedPasteGuard;
+
+impl BracketedPasteGuard {
+    fn new<W: Write>(out: &mut W) -> io::Result<Self> {
+        out.write_all(EnableBracketedPaste.as_ref())?;
+        Ok(BracketedPasteGuard)
+    }
+}
+
+impl Drop for BracketedPasteGuard {
+    fn drop(&mut self) {
+        // Errors are ignored, nothing to do about them here.
+        if let Ok(mut out) = console::conout_r() {
+            let _ = out.write_all(DisableBracketedPaste.as_ref());
+            let _ = out.flush();
+        }
+    }
 }
 
 impl Default for Context {
@@ -30,7 +90,21 @@ impl Context {
             buf: String::with_capacity(512),
             handler: Box::new(EmptyCompleter::new()),
             keymap: Box::new(keymap::Emacs::new()),
+            bracketed_paste: true,
+            paste: PasteState::default(),
         }
+    }
+
+    /// Turn bracketed paste on or off (on by default).  With it the terminal
+    /// marks pasted text, so it is not taken as commands (e.g. the vi esc
+    /// sequence, see [`keymap::Vi::set_esc_sequence`]).  It is only on while
+    /// a line is read.
+    pub fn set_bracketed_paste(&mut self, on: bool) -> &mut Self {
+        self.bracketed_paste = on;
+        if !on {
+            self.paste = PasteState::default();
+        }
+        self
     }
 
     pub fn set_completer(&mut self, completer: Box<dyn Completer>) -> &mut Self {
@@ -84,6 +158,13 @@ impl Context {
     ) -> io::Result<String> {
         con_init()?;
         let mut conout = conout().lock().into_raw_mode()?;
+        let _paste_guard = if self.bracketed_paste {
+            Some(BracketedPasteGuard::new(&mut conout)?)
+        } else {
+            None
+        };
+        // A paste does not continue into the next line.
+        self.paste.in_paste = false;
         let mut conin = conin();
         let mut ed = Editor::new_with_init_buffer(
             &mut conout,
@@ -105,16 +186,21 @@ impl Context {
                 conin.get_event()
             };
             match c {
-                Some(Ok(sl_console::event::Event::Key(key))) => {
+                Some(Ok(Event::Key(key))) => {
                     do_color = true;
-                    // More input already waiting means pasted text (or type
-                    // ahead), keymaps use this to not treat it as commands.
-                    ed.set_input_pending(conin.poll(Some(time::Duration::ZERO)));
+                    // Pasted text (or more input already waiting), keymaps
+                    // use this to not treat it as commands.
+                    ed.set_input_pending(
+                        self.paste
+                            .input_pending(|| conin.poll(Some(time::Duration::ZERO))),
+                    );
                     if self.keymap.handle_key(key, &mut ed, &mut *self.handler)? {
                         break;
                     }
                 }
-                Some(Ok(_)) => {}
+                Some(Ok(event)) => {
+                    self.paste.on_event(&event);
+                }
                 Some(Err(err)) if err.kind() == io::ErrorKind::WouldBlock => {
                     if do_color {
                         ed.use_closure(true);
@@ -135,5 +221,35 @@ impl Context {
             }
         }
         Ok(ed.into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn paste_state() {
+        let mut p = PasteState::default();
+        // No bracketed paste seen yet, input waiting means pasted.
+        assert!(p.input_pending(|| true));
+        assert!(!p.input_pending(|| false));
+        assert!(!p.on_event(&Event::Unsupported(vec![1])));
+        assert!(p.on_event(&Event::PasteStart));
+        assert!(p.input_pending(|| false));
+        assert!(p.on_event(&Event::PasteEnd));
+        // The terminal supports bracketed paste, typed keys that arrive
+        // together are not pasted.
+        assert!(!p.input_pending(|| true));
+        assert!(!p.input_pending(|| panic!("no need to poll")));
+    }
+
+    #[test]
+    fn bracketed_paste_guard() {
+        let mut out = Vec::new();
+        let guard = BracketedPasteGuard::new(&mut out).unwrap();
+        assert_eq!(out, b"\x1B[?2004h");
+        // Drop writes to the console (if there is one), must not panic.
+        drop(guard);
     }
 }
