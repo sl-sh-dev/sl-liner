@@ -36,6 +36,11 @@ where it was buggy (noted below).
   that wraps early in the prompt).  Control chars (`\x01`/`\x02` readline
   style markers in a prompt, `\r`) have no width (unicode-width 0.2 gives them
   a width of 1).
+- A buffer taller than the terminal was drawn wrong (the cursor could not
+  move above the top of the screen, so it was on the wrong row, edits went to
+  rows that were not shown and every redraw added a copy of the buffer to the
+  scrollback).  Only the rows around the cursor are shown now, the whole
+  buffer is written when the line is done.
 - Enter while an autosuggestion was shown computed the layout with the
   autosuggestion but did not draw it, which could leave the cursor on the
   wrong row before the newline.

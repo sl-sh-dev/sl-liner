@@ -106,9 +106,21 @@ pub fn handle_prompt(full_prompt: &str) -> &str {
     }
 }
 
-/// Terminal (columns, rows), 80x24 if it reports 0 (and always in unit tests).
+#[cfg(test)]
+thread_local! {
+    /// Terminal size in unit tests (80x24 if None).
+    pub static TEST_TERMINAL_SIZE: std::cell::Cell<Option<(usize, usize)>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Terminal (columns, rows), 80x24 if it reports 0 (and in unit tests unless
+/// set with TEST_TERMINAL_SIZE).
 pub fn terminal_size() -> io::Result<(usize, usize)> {
     if cfg!(test) {
+        #[cfg(test)]
+        if let Some(size) = TEST_TERMINAL_SIZE.with(|s| s.get()) {
+            return Ok(size);
+        }
         Ok((80, 24))
     } else {
         let (cols, rows) = sl_console::terminal_size()?;

@@ -214,6 +214,169 @@ pub struct Terminal<'a> {
     // Use the closure if it is set.
     use_closure: bool,
     buf: &'a mut String,
+    // Where the prompt starts in buf.
+    text_start: usize,
+    // Rows of the screen for the prompt and text, if they need more only the
+    // rows around the cursor are shown (None to show everything).
+    max_rows: Option<usize>,
+}
+
+/// Writes the rows top..top + rows of the layout of a stream written by
+/// write_prompt/show_lines (the rest is clipped).  Escape sequences (colors)
+/// are all written, text only if it is in the window.  Keeps track of where
+/// the terminal cursor is (row relative to the window).
+struct Clip {
+    out: String,
+    width: usize,
+    top: usize,
+    rows: usize,
+    /// Position in the layout of the stream.
+    pos: Pos,
+    /// Terminal cursor, row relative to top.
+    term: Pos,
+}
+
+impl Clip {
+    fn new(width: usize, top: usize, rows: usize) -> Self {
+        Clip {
+            out: String::new(),
+            width,
+            top,
+            rows,
+            pos: Pos::default(),
+            term: Pos::default(),
+        }
+    }
+
+    /// Move the terminal cursor to target (row relative to top).
+    fn move_to(&mut self, target: Pos) {
+        if self.term.col >= self.width {
+            // Pending wrap, resolve it (see show_lines).
+            self.out.push_str(" \r");
+            self.term = Pos {
+                row: self.term.row + 1,
+                col: 0,
+            };
+        }
+        if target.row > self.term.row {
+            for _ in self.term.row..target.row {
+                self.out.push_str("\r\n");
+            }
+            self.term = Pos {
+                row: target.row,
+                col: 0,
+            };
+        } else if target.row < self.term.row {
+            let _ = write!(
+                self.out,
+                "{}",
+                cursor::Up(to_u16(self.term.row - target.row))
+            );
+            self.term.row = target.row;
+        }
+        if self.term.col != target.col {
+            self.out.push('\r');
+            if target.col > 0 {
+                let _ = write!(self.out, "{}", cursor::Right(to_u16(target.col)));
+            }
+            self.term.col = target.col;
+        }
+    }
+
+    /// Text grapheme g.
+    fn text(&mut self, g: &str) {
+        let gw = grapheme_width(g);
+        let at = if gw > 0 {
+            draw_pos(self.pos, gw, self.width)
+        } else {
+            self.pos
+        };
+        if at.row >= self.top && at.row < self.top + self.rows {
+            let target = Pos {
+                row: at.row - self.top,
+                col: at.col,
+            };
+            // Where the terminal would draw it from where it is.
+            let natural = if gw > 0 {
+                draw_pos(self.term, gw, self.width)
+            } else {
+                self.term
+            };
+            if natural != target {
+                self.move_to(target);
+            }
+            self.out.push_str(g);
+            self.term = Pos {
+                row: target.row,
+                col: target.col + gw,
+            };
+        }
+        self.pos = Pos {
+            row: at.row,
+            col: at.col + gw,
+        };
+    }
+
+    fn feed(&mut self, stream: &str) {
+        let mut rest = stream;
+        while let Some(c) = rest.chars().next() {
+            if c == '\x1B' {
+                let len = escape_len(rest);
+                let esc = &rest[..len];
+                if let Some(n) = esc.strip_prefix("\x1B[").and_then(|e| e.strip_suffix('C')) {
+                    // Cursor right, positions are handled by move_to.
+                    let n: usize = n.parse().unwrap_or(1).max(1);
+                    self.pos.col = (self.pos.col + n).min(self.width.saturating_sub(1));
+                } else {
+                    self.out.push_str(esc);
+                }
+                rest = &rest[len..];
+            } else if c == '\r' {
+                self.pos.col = 0;
+                rest = &rest[1..];
+            } else if c == '\n' {
+                self.pos.row += 1;
+                rest = &rest[1..];
+            } else if c.is_control() {
+                // Zero width (readline markers), pass it on.
+                self.out.push(c);
+                rest = &rest[c.len_utf8()..];
+            } else {
+                let end = rest.find(|c: char| c.is_control()).unwrap_or(rest.len());
+                for g in rest[..end].graphemes(true) {
+                    self.text(g);
+                }
+                rest = &rest[end..];
+            }
+        }
+    }
+}
+
+/// Length of the escape sequence s starts with (CSI, OSC or ESC + one char).
+fn escape_len(s: &str) -> usize {
+    let b = s.as_bytes();
+    match b.get(1) {
+        Some(b'[') => b[2..]
+            .iter()
+            .position(|c| (0x40..=0x7E).contains(c))
+            .map_or(b.len(), |i| i + 3),
+        Some(b']') => {
+            // Ends with BEL or ST (ESC \\).
+            let mut i = 2;
+            while i < b.len() {
+                if b[i] == 0x07 {
+                    return i + 1;
+                }
+                if b[i] == 0x1B && b.get(i + 1) == Some(&b'\\') {
+                    return i + 2;
+                }
+                i += 1;
+            }
+            b.len()
+        }
+        Some(_) => 1 + s[1..].chars().next().map_or(0, char::len_utf8),
+        None => 1,
+    }
 }
 
 fn fmt_io_err(err: std::fmt::Error) -> io::Error {
@@ -278,6 +441,8 @@ impl<'a> Terminal<'a> {
             closure,
             buf,
             use_closure: true,
+            text_start: 0,
+            max_rows: None,
         }
     }
 
@@ -363,7 +528,14 @@ impl<'a> Terminal<'a> {
         Ok(())
     }
 
+    /// Rows of the screen the prompt and text can use, if they need more the
+    /// rows around the cursor are shown.  None shows all of them.
+    pub(crate) fn set_max_rows(&mut self, max_rows: Option<usize>) {
+        self.max_rows = max_rows;
+    }
+
     pub fn write_prompt(&mut self, prompt: &str) -> io::Result<()> {
+        self.text_start = self.buf.len();
         // Tabs are spaces like in the buffer (the layout counts them so).
         self.buf.push_str(&prompt.replace('\t', TAB_SPACES));
         Ok(())
@@ -566,24 +738,50 @@ impl<'a> Terminal<'a> {
     /// Finish the display, put the terminal cursor at the editor's cursor and
     /// write everything out.
     pub(crate) fn display(&mut self, metrics: Metrics, completion_lines: usize) -> io::Result<()> {
-        // At the end of the last column, move to the next row (see show_lines).
-        if metrics.end_pending_wrap {
-            self.buf.push_str(" \r");
-        }
+        let total_rows = metrics.num_rows();
+        match self.max_rows {
+            Some(max_rows) if total_rows > max_rows => {
+                // Taller than the screen (cursor::Up stops at the top), show
+                // the rows around the cursor.  One row less than fits, the
+                // cursor may need a row after the last one.
+                let rows = max_rows.saturating_sub(1).max(1);
+                let top = metrics
+                    .cursor
+                    .row
+                    .saturating_sub(rows - 1)
+                    .min(total_rows - rows);
+                let stream = self.buf.split_off(self.text_start.min(self.buf.len()));
+                let mut clip = Clip::new(metrics.width, top, rows);
+                clip.feed(&stream);
+                clip.move_to(Pos {
+                    row: metrics.cursor.row - top,
+                    col: metrics.cursor.col,
+                });
+                self.buf.push_str(&clip.out);
+                self.term_cursor_line = completion_lines + metrics.cursor.row - top + 1;
+            }
+            _ => {
+                // At the end of the last column, move to the next row (see
+                // show_lines).
+                if metrics.end_pending_wrap {
+                    self.buf.push_str(" \r");
+                }
 
-        // The term cursor is now on the bottom row. We may need to move it up
-        // to the row where the true cursor is.
-        let up = metrics.end.row.saturating_sub(metrics.cursor.row);
-        if up > 0 {
-            write!(self.buf, "{}", cursor::Up(to_u16(up))).map_err(fmt_io_err)?;
-        }
-        self.buf.push('\r');
-        if metrics.cursor.col > 0 {
-            write!(self.buf, "{}", cursor::Right(to_u16(metrics.cursor.col)))
-                .map_err(fmt_io_err)?;
-        }
+                // The term cursor is now on the bottom row. We may need to
+                // move it up to the row where the true cursor is.
+                let up = metrics.end.row.saturating_sub(metrics.cursor.row);
+                if up > 0 {
+                    write!(self.buf, "{}", cursor::Up(to_u16(up))).map_err(fmt_io_err)?;
+                }
+                self.buf.push('\r');
+                if metrics.cursor.col > 0 {
+                    write!(self.buf, "{}", cursor::Right(to_u16(metrics.cursor.col)))
+                        .map_err(fmt_io_err)?;
+                }
 
-        self.term_cursor_line = completion_lines + metrics.cursor.row + 1;
+                self.term_cursor_line = completion_lines + metrics.cursor.row + 1;
+            }
+        }
 
         write!(
             self.buf,

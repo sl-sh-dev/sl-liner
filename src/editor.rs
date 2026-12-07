@@ -223,6 +223,7 @@ impl<'a> Editor<'a> {
                 util::terminal_width()?,
             );
             self.term.clear_after_cursor()?;
+            self.term.set_max_rows(None);
             self.term.write_prompt(&prompt)?;
             self.term
                 .show_lines(&shown, is_match.then_some(&shown), metrics, true)?;
@@ -232,7 +233,9 @@ impl<'a> Editor<'a> {
             // The cursor goes after the last char (also in vi normal mode).
             self.cursor.set_no_eol(false);
             self.cursor.move_cursor_to_end_of_line(cur_buf!(self));
-            self.display_term_with_autosuggest(false)?;
+            // All of it (also if taller than the screen, it scrolls) so the
+            // whole line is left on the terminal.
+            self.display_term_inner(false, false)?;
         }
         self.term.write_newline()?;
         self.term.flush()
@@ -893,6 +896,12 @@ impl<'a> Editor<'a> {
     }
 
     fn display_term_with_autosuggest(&mut self, show_autosuggest: bool) -> io::Result<()> {
+        self.display_term_inner(show_autosuggest, true)
+    }
+
+    /// Display the prompt and buffer, if clip and they are taller than the
+    /// screen only the rows around the cursor.
+    fn display_term_inner(&mut self, show_autosuggest: bool, clip: bool) -> io::Result<()> {
         let prompt = self.get_prompt();
         let buf = cur_buf!(self);
         let is_search = self.is_search();
@@ -912,6 +921,8 @@ impl<'a> Editor<'a> {
         let completion_lines = self
             .term
             .maybe_write_completions(self.show_completions_hint.as_ref(), max_completion_rows)?;
+        self.term
+            .set_max_rows(clip.then(|| term_rows.saturating_sub(completion_lines).max(1)));
 
         // Write the prompt
         self.term.write_prompt(&prompt)?;

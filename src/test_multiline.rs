@@ -240,3 +240,234 @@ fn vi_count_insert_keeps_newline() {
     keys(&mut m, &mut ed, &[enter(), esc()]);
     assert_eq!(ed.current_buffer().to_string(), "x \\\nx \\\n");
 }
+
+/// A small terminal emulator (deferred wrap, scrolls at the bottom, cursor
+/// movement stops at the edges) for the sequences sl-liner writes.
+struct Screen {
+    w: usize,
+    h: usize,
+    grid: Vec<Vec<char>>,
+    r: usize,
+    c: usize,
+    pending: bool,
+}
+
+impl Screen {
+    fn new(w: usize, h: usize) -> Self {
+        Screen {
+            w,
+            h,
+            grid: vec![vec![' '; w]; h],
+            r: 0,
+            c: 0,
+            pending: false,
+        }
+    }
+
+    fn lf(&mut self) {
+        if self.r + 1 == self.h {
+            self.grid.remove(0);
+            self.grid.push(vec![' '; self.w]);
+        } else {
+            self.r += 1;
+        }
+    }
+
+    fn feed(&mut self, s: &str) {
+        let mut chars = s.chars().peekable();
+        while let Some(ch) = chars.next() {
+            match ch {
+                '\r' => {
+                    self.c = 0;
+                    self.pending = false;
+                }
+                '\n' => {
+                    self.lf();
+                    self.pending = false;
+                }
+                '\x1B' => {
+                    if chars.peek() != Some(&'[') {
+                        chars.next();
+                        continue;
+                    }
+                    chars.next();
+                    let mut params = String::new();
+                    let mut fin = ' ';
+                    for c in chars.by_ref() {
+                        if ('\x40'..='\x7E').contains(&c) {
+                            fin = c;
+                            break;
+                        }
+                        params.push(c);
+                    }
+                    let n = params.parse::<usize>().unwrap_or(1).max(1);
+                    match fin {
+                        'A' => {
+                            self.r = self.r.saturating_sub(n);
+                            self.pending = false;
+                        }
+                        'C' => {
+                            self.c = (self.c + n).min(self.w - 1);
+                            self.pending = false;
+                        }
+                        'J' if params.is_empty() => {
+                            for c in self.c..self.w {
+                                self.grid[self.r][c] = ' ';
+                            }
+                            for r in self.r + 1..self.h {
+                                self.grid[r] = vec![' '; self.w];
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                c if c.is_control() => {}
+                c => {
+                    if self.pending {
+                        self.c = 0;
+                        self.lf();
+                        self.pending = false;
+                    }
+                    self.grid[self.r][self.c] = c;
+                    if self.c + 1 == self.w {
+                        self.pending = true;
+                    } else {
+                        self.c += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    fn row(&self, r: usize) -> String {
+        self.grid[r]
+            .iter()
+            .collect::<String>()
+            .trim_end()
+            .to_string()
+    }
+}
+
+/// Rows of prompt "$ " and ASCII text (continuation lines indented by the
+/// prompt) on a w column terminal and the cursor (row, col) before idx.
+fn layout(text: &str, idx: usize, w: usize) -> (Vec<String>, (usize, usize)) {
+    let mut rows = vec![String::from("$ ")];
+    let mut cursor = None;
+    for (i, ch) in text.chars().chain(std::iter::once('\0')).enumerate() {
+        if rows.last().unwrap().len() == w && ch != '\n' {
+            rows.push(String::new());
+        }
+        if i == idx {
+            cursor = Some((rows.len() - 1, rows.last().unwrap().len()));
+        }
+        match ch {
+            '\0' => {}
+            '\n' => rows.push(String::from("  ")),
+            c => rows.last_mut().unwrap().push(c),
+        }
+    }
+    let rows = rows.into_iter().map(|r| r.trim_end().to_string()).collect();
+    (rows, cursor.unwrap())
+}
+
+#[test]
+fn tall_buffer_display() {
+    // A buffer taller than the terminal shows the rows around the cursor (the
+    // cursor was on the wrong row and redraws went into the scrollback).
+    let (w, h) = (20, 6);
+    crate::util::TEST_TERMINAL_SIZE.with(|s| s.set(Some((w, h))));
+    let out = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    struct Shared(std::rc::Rc<std::cell::RefCell<Vec<u8>>>);
+    impl std::io::Write for Shared {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            self.0.borrow_mut().extend_from_slice(b);
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut shared = Shared(out.clone());
+    let mut history = History::new();
+    let mut sbuf = String::new();
+    let rules = DefaultEditorRules::default();
+    let mut screen = Screen::new(w, h);
+    let mut ed = Editor::new(
+        &mut shared,
+        Prompt::from("$ "),
+        None,
+        &mut history,
+        &mut sbuf,
+        &rules,
+    )
+    .unwrap();
+    let mut consumed = 0;
+    let mut check = |ed: &mut Editor, what: &str| {
+        let data = out.borrow()[consumed..].to_vec();
+        consumed += data.len();
+        screen.feed(&String::from_utf8(data).unwrap());
+        let text = ed.current_buffer().to_string();
+        let (rows, (crow, ccol)) = layout(&text, ed.cursor(), w);
+        assert_eq!(
+            (screen.c, screen.row(screen.r)),
+            (ccol, rows[crow].clone()),
+            "{what}"
+        );
+        // The rows below the cursor on the screen are the next rows.
+        for d in 1..h - screen.r {
+            let expected = rows.get(crow + d).cloned().unwrap_or_default();
+            let shown = screen.row(screen.r + d);
+            assert!(
+                shown == expected || shown.is_empty(),
+                "{what}: row +{d} {shown:?}"
+            );
+        }
+    };
+    let text: String = (0..12)
+        .map(|i| format!("line{i}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    ed.insert_pasted(&text).unwrap();
+    check(&mut ed, "paste");
+    ed.move_cursor_to(0).unwrap();
+    check(&mut ed, "start");
+    ed.insert_str_after_cursor("X").unwrap();
+    check(&mut ed, "insert at start");
+    for idx in [30, 7, 55, 0, 69, 40] {
+        ed.move_cursor_to(idx).unwrap();
+        check(&mut ed, &format!("move to {idx}"));
+    }
+    // A long line that wraps in the middle.
+    ed.move_cursor_to(20).unwrap();
+    ed.insert_str_after_cursor(&"y".repeat(45)).unwrap();
+    check(&mut ed, "long line");
+    ed.move_cursor_to(0).unwrap();
+    check(&mut ed, "start again");
+    ed.move_cursor_to(ed.current_buffer().num_graphemes())
+        .unwrap();
+    check(&mut ed, "end");
+    // Random edits and moves (a fixed LCG).
+    let mut seed = 12345_u64;
+    let mut rand = |n: usize| {
+        seed = seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (seed >> 33) as usize % n.max(1)
+    };
+    for step in 0..400 {
+        let len = ed.current_buffer().num_graphemes();
+        match rand(6) {
+            0 => ed.insert_str_after_cursor("\n").unwrap(),
+            1 => ed.insert_str_after_cursor(&"z".repeat(rand(25))).unwrap(),
+            2 => ed.delete_before_cursor().unwrap(),
+            3 if len > 200 => {
+                ed.move_cursor_to(0).unwrap();
+                ed.current_buffer_mut().truncate(100);
+                ed.display_term().unwrap();
+            }
+            _ => ed.move_cursor_to(rand(len + 1)).unwrap(),
+        }
+        check(&mut ed, &format!("random step {step}"));
+    }
+    crate::util::TEST_TERMINAL_SIZE.with(|s| s.set(None));
+}
