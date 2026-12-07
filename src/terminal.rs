@@ -224,6 +224,9 @@ pub struct Terminal<'a> {
     // Rows of the screen for the prompt and text, if they need more only the
     // rows around the cursor are shown (None to show everything).
     max_rows: Option<usize>,
+    // The lines of a multi-line prompt before its last line (written once,
+    // again after clearing the screen), each ending with \r\n.
+    prompt_head: String,
 }
 
 /// Writes the rows top..top + rows of the layout of a stream written by
@@ -421,6 +424,7 @@ impl<'a> Terminal<'a> {
             use_closure: true,
             text_start: 0,
             max_rows: None,
+            prompt_head: String::new(),
         }
     }
 
@@ -445,7 +449,9 @@ impl<'a> Terminal<'a> {
             self.out.write_all(pline.as_bytes())?;
         }
         if let Some(index) = prompt.rfind('\n') {
-            prompt = prompt.split_at(index + 1).1.into()
+            let (head, last) = prompt.split_at(index + 1);
+            self.prompt_head = head.replace('\n', "\r\n");
+            prompt = last.into()
         }
         Ok(Prompt {
             prefix,
@@ -528,6 +534,8 @@ impl<'a> Terminal<'a> {
 
     pub fn clear(&mut self) -> io::Result<()> {
         write!(self.buf, "{}{}", clear::All, cursor::Goto(1, 1)).map_err(fmt_io_err)?;
+        // the lines of the prompt before the one that is redrawn
+        self.buf.push_str(&self.prompt_head);
         self.term_cursor_line = 1;
         Ok(())
     }

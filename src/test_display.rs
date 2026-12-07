@@ -665,3 +665,36 @@ fn clipped_with_completions_two_rows() {
     crate::util::TEST_TERMINAL_SIZE.with(|s| s.set(None));
     assert_eq!(scr.scrolls, 0);
 }
+
+#[test]
+fn clear_screen_multi_line_prompt() {
+    // Clearing the screen (Ctrl-L) shows all the lines of the prompt (they
+    // were only written when the line started).
+    use crate::{DefaultEditorRules, Editor, History, Prompt};
+    let out = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let mut shared = Shared(out.clone());
+    let mut history = History::new();
+    let mut sbuf = String::new();
+    let rules = DefaultEditorRules::default();
+    let mut ed = Editor::new(
+        &mut shared,
+        Prompt::from("[dir]\nmore\n$ "),
+        None,
+        &mut history,
+        &mut sbuf,
+        &rules,
+    )
+    .unwrap();
+    let mut consumed = 0;
+    take(&out, &mut consumed);
+    ed.insert_str_after_cursor("ab").unwrap();
+    take(&out, &mut consumed);
+    ed.clear().unwrap();
+    let cleared = take(&out, &mut consumed);
+    let home = cleared.find("\x1B[1;1H").expect("cleared") + 6;
+    let shown = crate::util::remove_codes(&cleared[home..]);
+    assert!(
+        shown.starts_with("[dir]\r\nmore\r\n") && shown.ends_with("$ ab\r"),
+        "{cleared:?}"
+    );
+}

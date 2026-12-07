@@ -1201,6 +1201,12 @@ impl Vi {
                         }
                         Ok(())
                     }
+                    KeyCode::Char('S') => {
+                        // S is cc (vim)
+                        let c = Key::new(KeyCode::Char('c'));
+                        self.handle_key_core(c, ed)?;
+                        self.handle_key_core(c, ed)
+                    }
                     KeyCode::Char('C') => {
                         // an insert (repeated with the text typed)
                         self.last_insert = Some(key);

@@ -2059,4 +2059,15 @@ mod vim_diff {
         vt(&mut m, &mut ed, "2rb5.3l.");
         assert_eq!(ed.current_buffer().to_string(), "bbbbbbbbbbbbba");
     }
+
+    #[test]
+    fn capital_s_is_cc() {
+        vi_normal!(ed, m, "ab\n  cd ef\ngh", 5);
+        vt(&mut m, &mut ed, "Sx\x1B");
+        assert_eq!(ed.current_buffer().to_string(), "ab\nx\ngh");
+        vt(&mut m, &mut ed, "j.");
+        assert_eq!(ed.current_buffer().to_string(), "ab\nx\nx");
+        vt(&mut m, &mut ed, "u");
+        assert_eq!(ed.current_buffer().to_string(), "ab\nx\ngh");
+    }
 }

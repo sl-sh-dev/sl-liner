@@ -4,7 +4,10 @@
 
 Maintenance release: modernized the crate, trimmed dependencies and fixed a
 number of bugs.  There are a few small API additions and some behavior changed
-where it was buggy (noted below).
+where it was buggy (noted below).  No public items were removed or changed
+from 0.7.0 (checked with `cargo semver-checks`), but sl-console's key types
+are part of the API (`KeyMap::handle_key` takes an `sl_console::event::Key`),
+a crate that names them needs the same sl-console (0.11).
 
 ### Toolchain and dependencies
 
@@ -36,6 +39,8 @@ where it was buggy (noted below).
   that wraps early in the prompt).  Control chars (`\x01`/`\x02` readline
   style markers in a prompt, `\r`) have no width (unicode-width 0.2 gives them
   a width of 1).
+- Clearing the screen (Ctrl-L) lost the lines of a multi-line prompt before
+  its last line.
 - The line left on the terminal when it is done is colored by the color
   closure, it had the colors from before the last keys (the closure runs
   after a pause in typing), e.g. Enter right after typing left the last
@@ -228,8 +233,9 @@ Commands now work on the line the cursor is on in a buffer with newlines
     with combining marks is a keyword char (`ViKeywordRule`'s default
     and `AlphanumericAndVariableKeywordRule` look at the first char of
     the grapheme).
-  - Tab after `f`, `t`, `F`, `T` or `r` is the tab char (it started
+    - Tab after `f`, `t`, `F`, `T` or `r` is the tab char (it started
     completion).
+  - `S` (the same as `cc`) was missing.
   - The column Up and Down keep (vi `j`/`k` and insert mode, emacs) was
     lost in vi insert mode and with a count with `0` (`10j`), kept after
     `h`/`l` (emacs Left/Right) that moved and back or a text object that

@@ -195,7 +195,7 @@ fn gen_cmd(rng: &mut Rng) -> String {
         }
         11..=13 => {
             // inserts
-            let i = rng.pick(&["i", "a", "I", "A", "o", "O", "C", "s"]);
+            let i = rng.pick(&["i", "a", "I", "A", "o", "O", "C", "s", "S"]);
             // A count on C changes more lines in vim (not in liner).
             let c = if i == "C" { String::new() } else { count(rng) };
             format!("{c}{i}{}", gen_text(rng))
@@ -374,7 +374,7 @@ vim.cmd('qa!')
     res
 }
 
-/// Known differences (left out): j and k on text with tabs, a count on C, D, J, dd and cc (also by .
+/// Known differences (left out): j and k on text with tabs, a count on C, D, J, dd, cc and S (also by .
 /// repeating them), the cursor after undo and redo (vim puts it where it was
 /// before the change), undo after an operator that did nothing (Neovim), iw
 /// and aw on an empty line, with a count and aw on whitespace at the end of a
@@ -410,7 +410,7 @@ fn known_difference(
     });
     let repeated = |n: &str| {
         let n = n.trim_start_matches(|c: char| c.is_ascii_digit());
-        ["C", "D", "dd", "cc", "d$", "c$", "J"]
+        ["C", "D", "dd", "cc", "S", "d$", "c$", "J"]
             .iter()
             .any(|c| n.starts_with(c))
     };
