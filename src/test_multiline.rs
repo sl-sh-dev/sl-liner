@@ -471,3 +471,57 @@ fn tall_buffer_display() {
     }
     crate::util::TEST_TERMINAL_SIZE.with(|s| s.set(None));
 }
+
+#[test]
+fn color_closure_sees_whole_buffer() {
+    use crate::terminal::{Metrics, Terminal};
+    let seen = std::rc::Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
+    let seen2 = seen.clone();
+    // Colors the text inside parens (needs to see the whole buffer).
+    let closure: crate::ColorClosure = Box::new(move |s: &str| {
+        seen2.borrow_mut().push(s.to_string());
+        s.replace('(', "<").replace(')', ">")
+    });
+    let mut out = Vec::new();
+    let mut sbuf = String::new();
+    let mut term = Terminal::new(Some(closure), &mut sbuf, &mut out);
+    let text = "(defn \"a\nb\"\n  x)";
+    let buf = crate::Buffer::from(text);
+    let m = Metrics::from_text("$ ", text, 0, 80);
+    term.show_lines(&buf, None, m, false).unwrap();
+    term.display(m, 0).unwrap();
+    // One call with all of the text.
+    assert_eq!(*seen.borrow(), vec![text.to_string()]);
+    let s = String::from_utf8(out).unwrap();
+    assert!(s.contains("<defn \"a"), "{s:?}");
+    assert!(s.contains("  x>"), "{s:?}");
+
+    // While typing (closure not used) each line keeps its colors.
+    let mut out = Vec::new();
+    let mut sbuf = String::new();
+    let seen3 = seen.clone();
+    let closure: crate::ColorClosure = Box::new(move |s: &str| {
+        seen3.borrow_mut().push(s.to_string());
+        // Loses the newlines.
+        format!("[{}]", s.replace('\n', ""))
+    });
+    let mut term = Terminal::new(Some(closure), &mut sbuf, &mut out);
+    let draw = |term: &mut Terminal, text: &str| {
+        let buf = crate::Buffer::from(text);
+        let m = Metrics::from_text("$ ", text, 0, 80);
+        term.show_lines(&buf, None, m, false).unwrap();
+        term.display(m, 0).unwrap();
+    };
+    // The closure changes the number of lines: called per line.
+    seen.borrow_mut().clear();
+    draw(&mut term, "ab\ncd");
+    assert_eq!(*seen.borrow(), vec!["ab\ncd", "ab", "cd"]);
+    term.use_closure(false);
+    draw(&mut term, "ab\ncde\nf");
+    assert_eq!(seen.borrow().len(), 3);
+    drop(term);
+    let s = String::from_utf8(out).unwrap();
+    let last = s.rsplit("\x1B[J").next().unwrap();
+    assert!(last.contains("[ab]\r\n"), "{last:?}");
+    assert!(last.contains("[cd]e\r\n"), "{last:?}");
+}

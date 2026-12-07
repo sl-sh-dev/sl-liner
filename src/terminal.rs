@@ -206,8 +206,8 @@ pub struct Terminal<'a> {
     // So if the cursor is on the same line as the prompt, `term_cursor_line == 1`.
     // If the cursor is on the line below the prompt, `term_cursor_line == 2`.
     term_cursor_line: usize,
-    // Last string that was colorized and last colorized version.
-    color_lines: Option<(String, String)>,
+    // Last text that was colorized and its colorized lines.
+    color_lines: Option<(String, Vec<String>)>,
     // A closure that is evaluated just before we write to out.
     // This allows us to do custom syntax highlighting and other fun stuff.
     closure: Option<ColorClosure>,
@@ -485,38 +485,59 @@ impl<'a> Terminal<'a> {
         self.use_closure = use_closure;
     }
 
-    fn colorize(&mut self, line: &str) -> String {
+    /// The lines of text colorized by the closure.  It is called once with all
+    /// of the text so it sees all the lines (an open string or paren on a
+    /// previous line), if it does not keep the lines it is called for each
+    /// line.  If the closure is not used now (while typing) the start of each
+    /// line that did not change keeps its last colors.
+    fn colorize_lines(&mut self, text: &str) -> Vec<String> {
+        let plain: Vec<&str> = text.split('\n').collect();
         match self.closure {
             Some(ref mut f) if self.use_closure => {
-                let color = f(line);
-                self.color_lines = Some((line.to_string(), color.clone()));
-                color
+                let colored = f(text);
+                let mut lines: Vec<String> = colored.split('\n').map(str::to_string).collect();
+                if lines.len() != plain.len() {
+                    lines = plain.iter().map(|l| f(l)).collect();
+                }
+                self.color_lines = Some((text.to_string(), lines.clone()));
+                lines
             }
             Some(_) => {
-                if let Some((old_line, colorized)) = &self.color_lines {
-                    if let Some(rest) = line.strip_prefix(old_line.as_str()) {
-                        let mut new_line = colorized.clone();
-                        new_line.push_str(rest);
-                        new_line
-                    } else {
-                        line.to_owned()
-                    }
-                } else {
-                    line.to_owned()
-                }
+                let old = self
+                    .color_lines
+                    .as_ref()
+                    .map(|(t, c)| (t.split('\n').collect::<Vec<_>>(), c));
+                plain
+                    .iter()
+                    .enumerate()
+                    .map(|(i, line)| {
+                        if let Some((old_plain, old_colored)) = &old
+                            && let (Some(op), Some(oc)) = (old_plain.get(i), old_colored.get(i))
+                            && let Some(rest) = line.strip_prefix(op)
+                        {
+                            format!("{oc}{rest}")
+                        } else {
+                            line.to_string()
+                        }
+                    })
+                    .collect()
             }
-            _ => line.to_owned(),
+            None => plain.iter().map(|l| l.to_string()).collect(),
         }
     }
 
-    /// Write line where the first buf_bytes bytes are from the buffer and the
-    /// rest from the autosuggestion.
-    fn display_with_suggest(&mut self, line: &str, mut buf_bytes: usize) -> io::Result<()> {
+    /// Write line where the first buf_bytes bytes are from the buffer (shown as
+    /// colored) and the rest from the autosuggestion.
+    fn display_with_suggest(
+        &mut self,
+        line: &str,
+        mut buf_bytes: usize,
+        colored: &str,
+    ) -> io::Result<()> {
         while !line.is_char_boundary(buf_bytes) {
             buf_bytes -= 1;
         }
-        let start = self.colorize(&printable_line(&line[..buf_bytes]));
-        self.buf.push_str(&start);
+        self.buf.push_str(colored);
         write!(self.buf, "{}", color::Yellow.fg_str()).map_err(fmt_io_err)?;
         self.buf.push_str(&printable_line(&line[buf_bytes..]));
         Ok(())
@@ -695,6 +716,18 @@ impl<'a> Terminal<'a> {
         let suggestion_after_buf = autosuggestion.is_some() && !buf.is_empty();
         let width = metrics.width;
         let mut pos = metrics.prompt_end;
+        // The buffer lines as written.
+        let colored = if (is_search && autosuggestion.is_some()) || buf.is_empty() {
+            Vec::new()
+        } else {
+            self.colorize_lines(&printable_line(&buf.to_string()))
+        };
+        let colored_line = |i: usize, line: &str| {
+            colored
+                .get(i)
+                .cloned()
+                .unwrap_or_else(|| printable_line(line).into_owned())
+        };
 
         for (i, line) in lines.enumerate() {
             if i > 0 {
@@ -723,12 +756,13 @@ impl<'a> Terminal<'a> {
                 }
                 self.buf.push_str(&printable_line(line));
             } else if line.len() > buf_num_remaining_bytes {
-                self.display_with_suggest(line, buf_num_remaining_bytes)?;
+                let start = colored_line(i, line.get(..buf_num_remaining_bytes).unwrap_or(""));
+                self.display_with_suggest(line, buf_num_remaining_bytes, &start)?;
                 buf_num_remaining_bytes = 0;
             } else {
                 // Count the newline as well.
                 buf_num_remaining_bytes = buf_num_remaining_bytes.saturating_sub(line.len() + 1);
-                let written_line = self.colorize(&printable_line(line));
+                let written_line = colored_line(i, line);
                 self.buf.push_str(&written_line);
             }
         }

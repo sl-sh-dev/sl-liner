@@ -36,6 +36,11 @@ where it was buggy (noted below).
   that wraps early in the prompt).  Control chars (`\x01`/`\x02` readline
   style markers in a prompt, `\r`) have no width (unicode-width 0.2 gives them
   a width of 1).
+- The color closure (`Context::edit_line`) is called once with the whole
+  buffer instead of once per line, so it can see strings and parens that span
+  lines.  If it does not keep the newlines it is called for each line as
+  before.  While typing (before the closure runs again) every line keeps its
+  colors, only the last line did.
 - A buffer taller than the terminal was drawn wrong (the cursor could not
   move above the top of the screen, so it was on the wrong row, edits went to
   rows that were not shown and every redraw added a copy of the buffer to the
