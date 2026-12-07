@@ -1,4 +1,5 @@
 //! Interface for Vi and Emacs KeyMaps
+use crate::editor::Enter;
 use crate::{Completer, Editor, Event, EventKind};
 use sl_console::event::{Key, KeyCode, KeyMod};
 use std::io::{self, ErrorKind};
@@ -22,6 +23,10 @@ pub trait KeyMap {
     fn overrides_key(&self, _key: Key, _editor: &Editor<'_>) -> bool {
         false
     }
+
+    /// Called after Enter inserted a newline (the line continues).  For
+    /// instance Vi records it as part of an insert to repeat.
+    fn after_newline<'a>(&mut self, _editor: &mut Editor<'a>) {}
 
     fn handle_key<'a>(
         &mut self,
@@ -57,9 +62,11 @@ pub trait KeyMap {
                 editor.skip_completions_hint();
             }
             (KeyCode::Char('\t'), None) => editor.complete(handler)?,
-            (KeyCode::Char('\n'), None) => {
-                done = editor.handle_newline()?;
-            }
+            (KeyCode::Char('\n'), None) => match editor.enter()? {
+                Enter::Done => done = true,
+                Enter::NewlineInserted => self.after_newline(editor),
+                Enter::Other => {}
+            },
             (KeyCode::Char('f'), Some(KeyMod::Ctrl))
                 if editor.is_currently_showing_autosuggestion() =>
             {

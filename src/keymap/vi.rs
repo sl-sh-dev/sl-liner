@@ -728,8 +728,11 @@ impl Vi {
                     res?;
                     self.count = 0;
                 }
-                // cursor moves to the left when switching from insert to normal mode
-                ed.move_cursor_left(1)?;
+                // cursor moves to the left when switching from insert to normal
+                // mode (but not to the previous line)
+                if ed.current_buffer().grapheme_before(ed.cursor()) != Some("\n") {
+                    ed.move_cursor_left(1)?;
+                }
                 self.pop_mode(ed)
             }
             (KeyCode::Char(c), None) => {
@@ -1703,6 +1706,13 @@ impl Vi {
 }
 
 impl KeyMap for Vi {
+    fn after_newline<'a>(&mut self, _editor: &mut Editor<'a>) {
+        // Part of the insert that . (and a count) repeats.
+        if self.mode() == Mode::Insert {
+            self.last_command.push(Key::new(KeyCode::Char('\n')));
+        }
+    }
+
     fn overrides_key(&self, key: Key, editor: &Editor<'_>) -> bool {
         // Ctrl-R is redo in normal mode (history search in insert mode or to
         // continue a search).

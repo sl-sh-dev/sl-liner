@@ -184,3 +184,59 @@ fn finish_line_vi_normal_trailing_newline() {
     // Ends on the empty second line (not moved back up to the first).
     assert!(!last.contains("\x1B[1A"), "{:?}", last);
 }
+
+#[test]
+fn vi_esc_on_empty_continuation_line() {
+    // Esc at the start of a line does not move to the previous line (i then
+    // inserted there).
+    editor!(ed, NO_HISTORY);
+    let mut m = keymap::Vi::new();
+    m.init(&mut ed);
+    typ(&mut m, &mut ed, "abc \\");
+    keys(&mut m, &mut ed, &[enter(), esc()]);
+    assert_eq!(ed.cursor(), 6);
+    keys(&mut m, &mut ed, &[k('i')]);
+    typ(&mut m, &mut ed, "x");
+    assert_eq!(ed.current_buffer().to_string(), "abc \\\nx");
+}
+
+#[test]
+fn vi_normal_enter_cursor_on_newline() {
+    // Enter in normal mode, the cursor is on the new empty line (not on the
+    // newline at the end of the previous one).
+    editor!(ed, NO_HISTORY);
+    let mut m = keymap::Vi::new();
+    m.init(&mut ed);
+    typ(&mut m, &mut ed, "abc \\");
+    keys(&mut m, &mut ed, &[esc(), enter()]);
+    ed.display_term().unwrap();
+    assert_eq!(ed.cursor(), 6);
+    keys(&mut m, &mut ed, &[k('i')]);
+    typ(&mut m, &mut ed, "x");
+    assert_eq!(ed.current_buffer().to_string(), "abc \\\nx");
+}
+
+#[test]
+fn vi_dot_repeat_keeps_newline() {
+    // Enter during an insert is part of what . repeats.
+    editor!(ed, NO_HISTORY);
+    let mut m = keymap::Vi::new();
+    m.init(&mut ed);
+    typ(&mut m, &mut ed, "a \\");
+    keys(&mut m, &mut ed, &[enter()]);
+    typ(&mut m, &mut ed, "b");
+    // $ is on the last b, . inserts before it (with the newline).
+    keys(&mut m, &mut ed, &[esc(), k('$'), k('.')]);
+    assert_eq!(ed.current_buffer().to_string(), "a \\\na \\\nbb");
+}
+
+#[test]
+fn vi_count_insert_keeps_newline() {
+    editor!(ed, NO_HISTORY);
+    let mut m = keymap::Vi::new();
+    m.init(&mut ed);
+    keys(&mut m, &mut ed, &[esc(), k('2'), k('i')]);
+    typ(&mut m, &mut ed, "x \\");
+    keys(&mut m, &mut ed, &[enter(), esc()]);
+    assert_eq!(ed.current_buffer().to_string(), "x \\\nx \\\n");
+}

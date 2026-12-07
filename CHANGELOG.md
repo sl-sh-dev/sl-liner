@@ -84,6 +84,10 @@ where it was buggy (noted below).
   last char of the suggestion, and replaying an insert with `.` or a count
   could trigger it.  It used the system clock (could panic if it went
   backwards) instead of a monotonic clock.
+- Vi: on an empty continuation line Esc moved the cursor to the end of the
+  previous line (and normal mode kept it on the newline), so `i` inserted on
+  the previous line and `x` joined the lines.
+- Vi: newlines entered during an insert were not repeated by `.` or a count.
 - Vi: Ctrl-R (redo) in normal mode started a history search.  Ctrl-R is still
   history search in insert mode and continues a search in progress.
 - Undo/redo used the byte length of the text as a grapheme count, so undoing
@@ -151,6 +155,8 @@ as several entries, as before).  Existing history files are read as before.
   `Buffer::remove_keep_register()` were added.
 - `Context::set_bracketed_paste()` (on by default) and
   `Editor::insert_pasted()`.
+- `KeyMap::after_newline()` (default does nothing), called when Enter
+  inserted a newline.
 - `KeyMap::overrides_key()` (default `false`) lets a keymap handle keys that
   are otherwise shared bindings (Tab, Enter, Ctrl-R...).
 - `Editor::is_searching()` (incremental history search in progress).

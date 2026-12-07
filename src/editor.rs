@@ -10,6 +10,17 @@ use crate::{Buffer, Cursor};
 use crate::{Completer, EditorRules, Terminal, util};
 use crate::{History, Metrics};
 
+/// What the enter key did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Enter {
+    /// The line is done.
+    Done,
+    /// A newline was inserted (the line continues).
+    NewlineInserted,
+    /// Something else (closed the completion list).
+    Other,
+}
+
 /// The core line editor. Displays and provides editing for history and the new buffer.
 pub struct Editor<'a> {
     prompt: Prompt,
@@ -231,6 +242,11 @@ impl<'a> Editor<'a> {
     /// rule says to evaluate it) or false if a newline was inserted (or a
     /// completion list closed).
     pub fn handle_newline(&mut self) -> io::Result<bool> {
+        Ok(self.enter()? == Enter::Done)
+    }
+
+    /// Handle the enter key, see [`Editor::handle_newline`].
+    pub(crate) fn enter(&mut self) -> io::Result<Enter> {
         self.history_fresh = false;
         if self.is_search() {
             self.accept_autosuggestion()?;
@@ -239,19 +255,19 @@ impl<'a> Editor<'a> {
         if self.show_completions_hint.is_some() {
             self.show_completions_hint = None;
             self.display_term()?;
-            return Ok(false);
+            return Ok(Enter::Other);
         }
 
         let buf = cur_buf_mut!(self);
         if self.editor_rules.evaluate_on_newline(buf) {
             self.finish_line()?;
-            Ok(true)
+            Ok(Enter::Done)
         } else {
             let pos = buf.num_graphemes();
             buf.insert_str(pos, "\n");
             self.cursor.move_cursor_to_end_of_line(buf);
             self.display_term()?;
-            Ok(false)
+            Ok(Enter::NewlineInserted)
         }
     }
 
