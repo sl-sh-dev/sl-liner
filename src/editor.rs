@@ -66,6 +66,12 @@ pub struct Editor<'a> {
 
     history_fresh: bool,
 
+    // The column moving up and down keeps (vim): the cursor and number of
+    // changes (undo actions) after the last move up or down and the column it
+    // wanted (usize::MAX the end of the line).  Used while the cursor and
+    // changes are the same.
+    vertical_col: Option<(usize, usize, usize)>,
+
     // More input was already waiting when the current key was read (pasted
     // text or fast typing), see set_input_pending().
     input_pending: bool,
@@ -140,6 +146,7 @@ impl<'a> Editor<'a> {
             history_subset_loc: None,
             autosuggestion: None,
             history_fresh: false,
+            vertical_col: None,
             input_pending: false,
         };
 
@@ -651,14 +658,15 @@ impl<'a> Editor<'a> {
         if let Some(str) = str {
             let mut c = str.chars();
             match c.next() {
+                // (the register is kept)
                 Some(f) if f.is_lowercase() => {
-                    self.cursor.delete_after_cursor(buf_mut);
+                    buf_mut.remove_keep_register(cursor, cursor + 1);
                     self.insert_str_after_cursor(
                         &(f.to_uppercase().collect::<String>() + c.as_str()),
                     )
                 }
                 Some(f) if f.is_uppercase() => {
-                    self.cursor.delete_after_cursor(buf_mut);
+                    buf_mut.remove_keep_register(cursor, cursor + 1);
                     self.insert_str_after_cursor(
                         &(f.to_lowercase().collect::<String>() + c.as_str()),
                     )
@@ -841,7 +849,11 @@ impl<'a> Editor<'a> {
     /// cursor (or the end of the line if it is shorter).
     fn move_to_column_in_line(&mut self, start: usize) -> io::Result<()> {
         let buf = cur_buf!(self);
-        let col = util::text_width(buf.range(self.line_start(), self.cursor.curr_grapheme()));
+        let (cursor, len) = (self.cursor.curr_grapheme(), buf.num_actions());
+        let col = match self.vertical_col {
+            Some((at, col, at_len)) if at == cursor && at_len == len => col,
+            _ => util::text_width(buf.range(self.line_start(), cursor)),
+        };
         let end = self.line_end_of(start);
         let mut pos = start;
         let mut width = 0;
@@ -854,7 +866,17 @@ impl<'a> Editor<'a> {
             pos += 1;
         }
         self.cursor.move_cursor_to(buf, pos);
-        self.display_term()
+        // after the display moved it off the end of the line (vi)
+        let res = self.display_term();
+        self.vertical_col = Some((self.cursor.curr_grapheme(), col, len));
+        res
+    }
+
+    /// Moving up or down goes to the end of the lines (until the cursor is
+    /// moved some other way), vi's `$`.
+    pub fn keep_end_of_line(&mut self) {
+        let len = cur_buf!(self).num_actions();
+        self.vertical_col = Some((self.cursor.curr_grapheme(), usize::MAX, len));
     }
 
     /// Moves the cursor to the start of the line (of a multi-line buffer).

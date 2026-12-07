@@ -160,6 +160,12 @@ impl Buffer {
         self.undone_actions.clear();
     }
 
+    /// The number of recorded changes (changes when the buffer is changed,
+    /// undone or redone).
+    pub(crate) fn num_actions(&self) -> usize {
+        self.actions.len()
+    }
+
     pub fn start_undo_group(&mut self) {
         self.actions.push((Action::StartGroup, 0));
     }

@@ -565,12 +565,13 @@ fn emacs_up_down_lines_then_history() {
     // Up on the first line goes to history.
     keys(&mut m, &mut ed, &[ctrl('p'), ctrl('p')]);
     assert_eq!(state(&ed), ("abc\ndefXYZ".into(), 10));
-    // Up in the history item moves a line, Down back to its last line and
-    // then to the new buffer.
+    // Up in the history item moves a line, Down back to its last line (the
+    // column it was at, past the end of the shorter line) and then to the
+    // new buffer.
     keys(&mut m, &mut ed, &[ctrl('p')]);
     assert_eq!(state(&ed), ("abc\ndefXYZ".into(), 3));
     keys(&mut m, &mut ed, &[ctrl('n')]);
-    assert_eq!(state(&ed), ("abc\ndefXYZ".into(), 7));
+    assert_eq!(state(&ed), ("abc\ndefXYZ".into(), 10));
     keys(&mut m, &mut ed, &[ctrl('n')]);
     assert_eq!(state(&ed), ("abc\ndef".into(), 7));
 }
@@ -1608,4 +1609,232 @@ fn no_hidden_completion_list() {
     let done = m.handle_key(enter(), &mut ed, &mut NoComp).unwrap();
     crate::util::TEST_TERMINAL_SIZE.with(|s| s.set(None));
     assert!(done);
+}
+
+/// Bugs found by the differential test against Neovim (test_vim.rs).
+mod vim_diff {
+    use super::*;
+
+    /// Type keys, ESC is Esc.
+    fn vt(m: &mut keymap::Vi, ed: &mut Editor, s: &str) {
+        let ks: Vec<Key> = s
+            .chars()
+            .map(|c| if c == '\x1B' { esc() } else { k(c) })
+            .collect();
+        keys(m, ed, &ks);
+    }
+
+    #[test]
+    fn r_and_tilde_keep_register() {
+        vi_normal!(ed, m, "abc", 0);
+        vt(&mut m, &mut ed, "xrzp");
+        assert_eq!(state(&ed), ("zac".into(), 1));
+        vi_normal!(ed, m, "ab", 0);
+        vt(&mut m, &mut ed, "x~p");
+        assert_eq!(ed.current_buffer().to_string(), "Ba");
+    }
+
+    #[test]
+    fn count_does_not_leak() {
+        // the count of 2. was used by the s after it
+        vi_normal!(ed, m, "abc abc\n b. cd \nab ee", 10);
+        vt(&mut m, &mut ed, "~2.syyy\x1B");
+        assert_eq!(ed.current_buffer().to_string(), "abc abc\n b. Cyyy \nab ee");
+    }
+
+    #[test]
+    fn d0_repeat_and_count() {
+        // the 0 after a count (. or 2d0) was a digit, d stayed pending
+        vi_normal!(ed, m, " ee abc cd", 3);
+        vt(&mut m, &mut ed, "d0.");
+        assert_eq!(state(&ed), (" abc cd".into(), 0));
+        assert!(m.is_normal_mode());
+        vi_normal!(ed, m, "abcdef", 4);
+        vt(&mut m, &mut ed, "2d0");
+        assert_eq!(state(&ed), ("ef".into(), 0));
+    }
+
+    #[test]
+    fn repeat_text_objects() {
+        vi_normal!(ed, m, "ab cd ef gh", 0);
+        vt(&mut m, &mut ed, "ciwxy\x1Bw.w.");
+        assert_eq!(ed.current_buffer().to_string(), "xy xy xy gh");
+        vi_normal!(ed, m, "ab (cd) (ef)", 4);
+        vt(&mut m, &mut ed, "ca(x\x1Bf(.");
+        assert_eq!(ed.current_buffer().to_string(), "ab x x");
+        vi_normal!(ed, m, "ab cd ef", 0);
+        vt(&mut m, &mut ed, "daw.");
+        assert_eq!(ed.current_buffer().to_string(), "ef");
+    }
+
+    #[test]
+    fn word_objects() {
+        // iw on whitespace is the whitespace
+        vi_normal!(ed, m, "b.  abc x.y", 2);
+        vt(&mut m, &mut ed, "diw");
+        assert_eq!(state(&ed), ("b.abc x.y".into(), 2));
+        // aw with no whitespace after it takes the whitespace before it
+        vi_normal!(ed, m, "ee (ab) cd", 3);
+        vt(&mut m, &mut ed, "daw");
+        assert_eq!(state(&ed), ("eeab) cd".into(), 2));
+        // but not the indent
+        vi_normal!(ed, m, "  abc", 3);
+        vt(&mut m, &mut ed, "daw");
+        assert_eq!(ed.current_buffer().to_string(), "  ");
+        // not the newline after it
+        vi_normal!(ed, m, "a ye\nab", 2);
+        vt(&mut m, &mut ed, "cawzy\x1B");
+        assert_eq!(ed.current_buffer().to_string(), "azy\nab");
+        // yaw: the cursor at its start
+        vi_normal!(ed, m, "a y\nb", 2);
+        vt(&mut m, &mut ed, "yaw");
+        assert_eq!(ed.cursor(), 1);
+        // a count past the end of the line is aborted
+        vi_normal!(ed, m, "ab cd", 3);
+        vt(&mut m, &mut ed, "d3aw");
+        assert_eq!(ed.current_buffer().to_string(), "ab cd");
+    }
+
+    #[test]
+    fn block_after_cursor() {
+        // not in a block: the next one (vim 9.1)
+        vi_normal!(ed, m, "ab (cd) ef", 0);
+        vt(&mut m, &mut ed, "di(");
+        assert_eq!(state(&ed), ("ab () ef".into(), 4));
+        vi_normal!(ed, m, "a\n(bc)", 0);
+        vt(&mut m, &mut ed, "ya(");
+        assert_eq!(ed.cursor(), 2);
+        // an unmatched close after the cursor: no
+        vi_normal!(ed, m, "a) (b)", 0);
+        vt(&mut m, &mut ed, "di(");
+        assert_eq!(ed.current_buffer().to_string(), "a) (b)");
+        // an unmatched open before it: no
+        vi_normal!(ed, m, "(a b (c)", 3);
+        vt(&mut m, &mut ed, "di(");
+        assert_eq!(ed.current_buffer().to_string(), "(a b (c)");
+    }
+
+    #[test]
+    fn exclusive_motion_over_lines() {
+        // b to the line above does not delete its newline
+        vi_normal!(ed, m, "a abc\ncd ab \n ", 6);
+        vt(&mut m, &mut ed, "db");
+        assert_eq!(ed.current_buffer().to_string(), "a \ncd ab \n ");
+        // ... and from the indent it is the lines
+        vi_normal!(ed, m, "cd\n ab", 3);
+        vt(&mut m, &mut ed, "cBx\x1B");
+        assert_eq!(ed.current_buffer().to_string(), "x\n ab");
+        // a delete over lines from the indent to the end of a line
+        vi_normal!(ed, m, "z\na \n\ncd", 0);
+        vt(&mut m, &mut ed, "dE");
+        assert_eq!(ed.current_buffer().to_string(), "\ncd");
+        // dE to the empty last line
+        vi_normal!(ed, m, "ee\nabc\na\n", 7);
+        vt(&mut m, &mut ed, "dE");
+        assert_eq!(ed.current_buffer().to_string(), "ee\nabc");
+    }
+
+    #[test]
+    fn w_for_operator() {
+        // dw on an empty line deletes the line
+        vi_normal!(ed, m, "\n  ee abc", 0);
+        vt(&mut m, &mut ed, "dw");
+        assert_eq!(ed.current_buffer().to_string(), "  ee abc");
+        // the last word of a line
+        vi_normal!(ed, m, "  abc\nxyz", 2);
+        vt(&mut m, &mut ed, "dw");
+        assert_eq!(ed.current_buffer().to_string(), "  \nxyz");
+    }
+
+    #[test]
+    fn b_at_start_aborts() {
+        vi_normal!(ed, m, " \ncd", 0);
+        vt(&mut m, &mut ed, "cb");
+        assert!(m.is_normal_mode());
+        // a count that gets to the start of the buffer at an empty line
+        vi_normal!(ed, m, "\ncd ", 1);
+        vt(&mut m, &mut ed, "c2b");
+        assert!(m.is_normal_mode());
+        assert_eq!(ed.current_buffer().to_string(), "\ncd ");
+        // getting to the start ends it
+        vi_normal!(ed, m, "  b. cd", 2);
+        vt(&mut m, &mut ed, "c3by\x1B");
+        assert_eq!(ed.current_buffer().to_string(), "yb. cd");
+    }
+
+    #[test]
+    fn caret_on_blank_line() {
+        vi_normal!(ed, m, "b\n   \nq", 4);
+        vt(&mut m, &mut ed, "d^");
+        assert_eq!(ed.current_buffer().to_string(), "b\n   \nq");
+    }
+
+    #[test]
+    fn dot_repeats_changes_only() {
+        // a yank is not what . repeats
+        vi_normal!(ed, m, "ab", 0);
+        vt(&mut m, &mut ed, "Az\x1Byw.");
+        assert_eq!(ed.current_buffer().to_string(), "abzz");
+        // p is
+        vi_normal!(ed, m, "ab", 0);
+        vt(&mut m, &mut ed, "xp.");
+        assert_eq!(ed.current_buffer().to_string(), "baa");
+        // J and ~ that did nothing are not
+        vi_normal!(ed, m, "ab\ncd", 3);
+        vt(&mut m, &mut ed, "xJ.");
+        assert_eq!(ed.current_buffer().to_string(), "ab\n");
+        vi_normal!(ed, m, "ab\n", 0);
+        vt(&mut m, &mut ed, "xj~k.");
+        assert_eq!(ed.current_buffer().to_string(), "\n");
+    }
+
+    #[test]
+    fn put() {
+        // text of lines: the cursor at its start
+        vi_normal!(ed, m, "a\nb c", 0);
+        vt(&mut m, &mut ed, "dEp");
+        assert_eq!(state(&ed), (" a\nbc".into(), 1));
+        // on an empty line at the cursor
+        vi_normal!(ed, m, "ab\n\ncd", 0);
+        vt(&mut m, &mut ed, "xjp");
+        assert_eq!(ed.current_buffer().to_string(), "b\na\ncd");
+        // the line of dd is kept after an operator that failed
+        vi_normal!(ed, m, "ab\ncd", 0);
+        vt(&mut m, &mut ed, "dddfzP");
+        assert_eq!(ed.current_buffer().to_string(), "ab\ncd");
+    }
+
+    #[test]
+    fn undo_after_nothing() {
+        // x on an empty buffer is not a change for undo
+        vi_normal!(ed, m, "abc", 1);
+        vt(&mut m, &mut ed, "ddxu");
+        assert_eq!(ed.current_buffer().to_string(), "abc");
+    }
+
+    #[test]
+    fn up_down_column() {
+        // $ keeps the end of the line
+        vi_normal!(ed, m, "(ab)\n\nabcdef", 0);
+        vt(&mut m, &mut ed, "$jj");
+        assert_eq!(ed.cursor(), 11);
+        vt(&mut m, &mut ed, "kk");
+        assert_eq!(ed.cursor(), 3);
+        // the column across a shorter line, not after a change
+        vi_normal!(ed, m, "abcd\n\nabcd", 3);
+        vt(&mut m, &mut ed, "jj");
+        assert_eq!(ed.cursor(), 9);
+        vi_normal!(ed, m, "abcd\nab", 3);
+        vt(&mut m, &mut ed, "jrzk");
+        assert_eq!(ed.cursor(), 1);
+    }
+
+    #[test]
+    fn empty_line_is_a_word() {
+        vi_normal!(ed, m, "ab\n\ncd", 0);
+        vt(&mut m, &mut ed, "w");
+        assert_eq!(ed.cursor(), 3);
+        vt(&mut m, &mut ed, "wb");
+        assert_eq!(ed.cursor(), 3);
+    }
 }

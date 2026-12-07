@@ -195,6 +195,34 @@ Commands now work on the line the cursor is on in a buffer with newlines
   that is not found deleted the char under the cursor.  An aborted `c`
   (`c<Esc>`) left its undo group open (the next undo removed only part of
   the insert before it) and cleared what `.` repeats.
+- Vi, found by comparing with Neovim (see `src/test_vim.rs`):
+  - `r` and `~` put the replaced char in the register (`p` pasted it).
+  - A count was kept after `~` and `.` (`2.` then `s` replaced two chars),
+    and `0` after a count was a digit (`2d0`, `.` after `d0` stayed pending).
+  - `.` did not repeat `c` or `d` with a text object (`ciw`, `daw`, `ca(`),
+    it repeated `p`/`P` (now it does), and a yank, `J` on the last line or
+    `~` on an empty line replaced what it repeats.
+  - `iw`/`aw` on whitespace took the words around it, `aw` on a word with no
+    whitespace after it did not take the whitespace before it (vim, not the
+    indent), and took the newline after it; a count past the end of the
+    line is aborted.
+  - `i(`/`a(` (and the other blocks) when the cursor is not in one use the
+    next one after the cursor, like vim 9.1.
+  - An operator with an exclusive motion that ends at the start of a line
+    (`db`, `cB` to the line above) did not stop at the end of the line
+    before it (or work on the lines when it starts in the indent), and a
+    delete over lines from the indent to the end of a line is of the lines
+    (vim's rules).
+  - `dw` on an empty line deletes the line, `w`/`b`/`W`/`B` stop on empty
+    lines (an empty line is a word), and `b` for an operator at the start of
+    the buffer aborts it.
+  - `j`/`k` keep the column across shorter lines (and after `$`, the end of
+    the lines), also Up and Down in emacs mode.
+  - `^` on a blank line went past its last char, `p` on an empty line put
+    the text on the next line, a put of text with newlines leaves the
+    cursor at its start, the line of `dd` was lost from the register after
+    an operator that failed, and `x` with nothing to delete was a change
+    for undo.
 
 ### History file format
 
@@ -240,8 +268,10 @@ as several entries, as before).  Existing history files are read as before.
 - The example no longer needs `regex`, its vi mode shows the `jk` esc sequence.
 - GitHub Actions now runs fmt, clippy, docs, an MSRV check and tests on Linux,
   macOS and Windows.
-- Many more tests (about 450, up from 258), including the input loop of
-  `Context` (scripted keys, pastes and timeouts).
+- Many more tests (about 470, up from 258), including the input loop of
+  `Context` (scripted keys, pastes and timeouts), and a differential test
+  of the vi keymap against Neovim (random commands on random multi-line
+  buffers, `cargo test --lib vi_matches_nvim -- --ignored`, needs `nvim`).
 
 ## 0.7.0 and earlier
 
