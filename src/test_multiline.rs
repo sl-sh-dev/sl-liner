@@ -733,8 +733,9 @@ fn vi_open_and_join() {
     assert_eq!(state(&ed), ("abc\ny def\nx".into(), 5));
     typ(&mut m, &mut ed, "k3J");
     assert_eq!(ed.current_buffer().to_string(), "abc y def x");
+    // undo all of the joins
     typ(&mut m, &mut ed, "u");
-    assert_eq!(ed.current_buffer().to_string(), "abc y def\nx");
+    assert_eq!(ed.current_buffer().to_string(), "abc\ny def\nx");
 }
 
 #[test]
@@ -771,4 +772,523 @@ fn vi_put_after_other_yank_is_not_linewise() {
     vi_normal!(ed, m, "abc\nx", 0);
     typ(&mut m, &mut ed, "yyyeP");
     assert_eq!(ed.current_buffer().to_string(), "abcabc\nx");
+}
+
+// Multi-line vi fixes from review.
+mod vi_lines {
+    use super::*;
+
+    #[test]
+    fn r01_esc_after_crlf_does_not_move_up() {
+        vi_normal!(ed, m, "ab\r\ncd", 3);
+        typ(&mut m, &mut ed, "i");
+        keys(&mut m, &mut ed, &[esc()]);
+        assert_eq!(ed.cursor(), 3);
+    }
+
+    #[test]
+    fn r02_undo_3j_restores_all() {
+        vi_normal!(ed, m, "a\nb\nc", 0);
+        typ(&mut m, &mut ed, "3J");
+        assert_eq!(ed.current_buffer().to_string(), "a b c");
+        typ(&mut m, &mut ed, "u");
+        assert_eq!(ed.current_buffer().to_string(), "a\nb\nc");
+    }
+
+    #[test]
+    fn r03_count_o_opens_lines() {
+        vi_normal!(ed, m, "abc", 0);
+        typ(&mut m, &mut ed, "3ox");
+        keys(&mut m, &mut ed, &[esc()]);
+        assert_eq!(ed.current_buffer().to_string(), "abc\nx\nx\nx");
+    }
+
+    #[test]
+    fn r04_dd_dot_repeats() {
+        vi_normal!(ed, m, "a\nb\nc", 0);
+        typ(&mut m, &mut ed, "dd");
+        assert_eq!(ed.current_buffer().to_string(), "b\nc");
+        typ(&mut m, &mut ed, ".");
+        assert_eq!(ed.current_buffer().to_string(), "c");
+    }
+
+    #[test]
+    fn r05_yy_empty_line_p() {
+        vi_normal!(ed, m, "abc\n\ndef", 4);
+        typ(&mut m, &mut ed, "yyp");
+        assert_eq!(ed.current_buffer().to_string(), "abc\n\n\ndef");
+    }
+
+    #[test]
+    fn r06_df_not_found_deletes_nothing() {
+        vi_normal!(ed, m, "abc\nx", 0);
+        typ(&mut m, &mut ed, "dfx");
+        assert_eq!(ed.current_buffer().to_string(), "abc\nx");
+    }
+
+    #[test]
+    fn r07_dw_last_word_keeps_newline() {
+        vi_normal!(ed, m, "ab cd\nef", 3);
+        typ(&mut m, &mut ed, "dw");
+        assert_eq!(ed.current_buffer().to_string(), "ab \nef");
+    }
+
+    #[test]
+    fn r08_up_first_line_no_history_keeps_cursor() {
+        editor!(ed, NO_HISTORY);
+        let mut m = keymap::Emacs::new();
+        ed.insert_str_after_cursor("abc\ndef").unwrap();
+        ed.move_cursor_to(1).unwrap();
+        keys(&mut m, &mut ed, &[key(KeyCode::Up)]);
+        assert_eq!(ed.cursor(), 1);
+    }
+
+    #[test]
+    fn r09_cc_dot() {
+        vi_normal!(ed, m, "abc\ndef", 0);
+        typ(&mut m, &mut ed, "ccx");
+        keys(&mut m, &mut ed, &[esc()]);
+        assert_eq!(ed.current_buffer().to_string(), "x\ndef");
+        typ(&mut m, &mut ed, "j.");
+        assert_eq!(ed.current_buffer().to_string(), "x\nx");
+    }
+
+    #[test]
+    fn r10_big_c_dot() {
+        vi_normal!(ed, m, "abc\ndef", 1);
+        typ(&mut m, &mut ed, "Cx");
+        keys(&mut m, &mut ed, &[esc()]);
+        assert_eq!(ed.current_buffer().to_string(), "ax\ndef");
+        typ(&mut m, &mut ed, "j.");
+        assert_eq!(ed.current_buffer().to_string(), "ax\ndx");
+        typ(&mut m, &mut ed, "0x");
+        assert_eq!(ed.current_buffer().to_string(), "ax\nx");
+    }
+
+    #[test]
+    fn r12_dd_last_line_undo_cursor() {
+        vi_normal!(ed, m, "ab\ncd", 3);
+        typ(&mut m, &mut ed, "dd");
+        assert_eq!(state(&ed), ("ab".into(), 0));
+        typ(&mut m, &mut ed, "u");
+        assert_eq!(ed.current_buffer().to_string(), "ab\ncd");
+        assert_eq!(ed.cursor(), 3);
+    }
+}
+
+mod vi_lines2 {
+    use super::*;
+
+    #[test]
+    fn s01_x_then_dd_dot() {
+        vi_normal!(ed, m, "ab\ncd\nef", 0);
+        typ(&mut m, &mut ed, "xjdd");
+        assert_eq!(ed.current_buffer().to_string(), "b\nef");
+        typ(&mut m, &mut ed, ".");
+        assert_eq!(ed.current_buffer().to_string(), "b");
+    }
+
+    #[test]
+    fn s02_j_dot() {
+        vi_normal!(ed, m, "a\nb\nc\nd", 0);
+        typ(&mut m, &mut ed, "J.");
+        assert_eq!(ed.current_buffer().to_string(), "a b c\nd");
+    }
+
+    #[test]
+    fn s03_o_undo() {
+        vi_normal!(ed, m, "abc", 0);
+        typ(&mut m, &mut ed, "oxx");
+        keys(&mut m, &mut ed, &[esc()]);
+        typ(&mut m, &mut ed, "u");
+        assert_eq!(ed.current_buffer().to_string(), "abc");
+        typ(&mut m, &mut ed, "Oy");
+        keys(&mut m, &mut ed, &[esc()]);
+        assert_eq!(ed.current_buffer().to_string(), "y\nabc");
+        typ(&mut m, &mut ed, "u");
+        assert_eq!(ed.current_buffer().to_string(), "abc");
+    }
+
+    #[test]
+    fn s04_insert_left_enter_undo() {
+        editor!(ed, NO_HISTORY);
+        let mut m = keymap::Vi::new();
+        m.init(&mut ed);
+        typ(&mut m, &mut ed, "abc \\");
+        keys(&mut m, &mut ed, &[key(KeyCode::Left), enter()]);
+        typ(&mut m, &mut ed, "x");
+        keys(&mut m, &mut ed, &[esc()]);
+        assert_eq!(ed.current_buffer().to_string(), "abc \nx\\");
+        typ(&mut m, &mut ed, "u");
+        assert_eq!(ed.current_buffer().to_string(), "abc \\");
+    }
+
+    #[test]
+    fn s05_insert_left_enter_dot() {
+        editor!(ed, NO_HISTORY);
+        let mut m = keymap::Vi::new();
+        m.init(&mut ed);
+        typ(&mut m, &mut ed, "abc \\");
+        keys(&mut m, &mut ed, &[key(KeyCode::Left), enter()]);
+        typ(&mut m, &mut ed, "x");
+        keys(&mut m, &mut ed, &[esc()]);
+        assert_eq!(ed.current_buffer().to_string(), "abc \nx\\");
+        // cursor on x; . inserts "\nx" before it
+        typ(&mut m, &mut ed, ".");
+        assert_eq!(ed.current_buffer().to_string(), "abc \n\nxx\\");
+    }
+
+    #[test]
+    fn s06_r_enter() {
+        vi_normal!(ed, m, "ab \\", 0);
+        typ(&mut m, &mut ed, "r");
+        keys(&mut m, &mut ed, &[enter()]);
+        // vim: replaces a with a newline, stays in normal mode
+        assert_eq!(ed.current_buffer().to_string(), "\nb \\");
+        typ(&mut m, &mut ed, "x");
+        assert_eq!(ed.current_buffer().to_string(), "\n \\");
+    }
+
+    #[test]
+    fn s07_d_enter() {
+        vi_normal!(ed, m, "ab \\", 1);
+        typ(&mut m, &mut ed, "d");
+        keys(&mut m, &mut ed, &[enter()]);
+        typ(&mut m, &mut ed, "x");
+        let s = ed.current_buffer().to_string();
+        assert!(!s.contains("a\n"), "{:?}", s);
+    }
+
+    #[test]
+    fn s08_ojk() {
+        editor!(ed, NO_HISTORY);
+        let mut m = keymap::Vi::new();
+        m.set_esc_sequence('j', 'k', 100000);
+        m.init(&mut ed);
+        typ(&mut m, &mut ed, "abc");
+        keys(&mut m, &mut ed, &[esc()]);
+        typ(&mut m, &mut ed, "ojk");
+        assert_eq!(state(&ed), ("abc\n".into(), 4));
+        typ(&mut m, &mut ed, "ix");
+        assert_eq!(ed.current_buffer().to_string(), "abc\nx");
+    }
+
+    #[test]
+    fn s09_enter_jk() {
+        editor!(ed, NO_HISTORY);
+        let mut m = keymap::Vi::new();
+        m.set_esc_sequence('j', 'k', 100000);
+        m.init(&mut ed);
+        typ(&mut m, &mut ed, "ab \\");
+        keys(&mut m, &mut ed, &[enter()]);
+        typ(&mut m, &mut ed, "jk");
+        assert_eq!(state(&ed), ("ab \\\n".into(), 5));
+        typ(&mut m, &mut ed, ".");
+        assert_eq!(ed.current_buffer().to_string(), "ab \\\nab \\\n");
+    }
+
+    #[test]
+    fn s10_put_count_and_undo() {
+        vi_normal!(ed, m, "a\nb", 0);
+        typ(&mut m, &mut ed, "yy2p");
+        assert_eq!(state(&ed), ("a\na\na\nb".into(), 2));
+        typ(&mut m, &mut ed, "u");
+        assert_eq!(ed.current_buffer().to_string(), "a\nb");
+    }
+
+    #[test]
+    fn s11_dd_only_line_then_p() {
+        vi_normal!(ed, m, "abc", 1);
+        typ(&mut m, &mut ed, "dd");
+        assert_eq!(state(&ed), ("".into(), 0));
+        typ(&mut m, &mut ed, "p");
+        assert_eq!(ed.current_buffer().to_string(), "\nabc");
+    }
+
+    #[test]
+    fn s12_dd_first_line_crlf() {
+        vi_normal!(ed, m, "ab\r\ncd", 0);
+        typ(&mut m, &mut ed, "dd");
+        assert_eq!(state(&ed), ("cd".into(), 0));
+        typ(&mut m, &mut ed, "p");
+        assert_eq!(ed.current_buffer().to_string(), "cd\nab");
+    }
+
+    #[test]
+    fn s13_dollar_crlf() {
+        vi_normal!(ed, m, "ab\r\ncd", 0);
+        typ(&mut m, &mut ed, "$");
+        assert_eq!(ed.cursor(), 1);
+        typ(&mut m, &mut ed, "l");
+        assert_eq!(ed.cursor(), 1);
+        typ(&mut m, &mut ed, "j");
+        assert_eq!(ed.cursor(), 4);
+        typ(&mut m, &mut ed, "kA!");
+        keys(&mut m, &mut ed, &[esc()]);
+        assert_eq!(ed.current_buffer().to_string(), "ab!\r\ncd");
+    }
+
+    #[test]
+    fn s14_count_h_l_x_on_line() {
+        vi_normal!(ed, m, "abc\ndef", 5);
+        typ(&mut m, &mut ed, "9h");
+        assert_eq!(ed.cursor(), 4);
+        typ(&mut m, &mut ed, "9l");
+        assert_eq!(ed.cursor(), 6);
+        typ(&mut m, &mut ed, "9x");
+        assert_eq!(state(&ed), ("abc\nde".into(), 5));
+    }
+
+    #[test]
+    fn s15_j_on_ws_only_next() {
+        vi_normal!(ed, m, "abc\n   \nd", 0);
+        typ(&mut m, &mut ed, "J");
+        assert_eq!(ed.current_buffer().to_string(), "abc\nd");
+    }
+
+    #[test]
+    fn s16_big_a_dot_other_line() {
+        vi_normal!(ed, m, "ab\ncd", 0);
+        typ(&mut m, &mut ed, "A!");
+        keys(&mut m, &mut ed, &[esc()]);
+        typ(&mut m, &mut ed, "j.");
+        assert_eq!(ed.current_buffer().to_string(), "ab!\ncd!");
+        typ(&mut m, &mut ed, "kI-");
+        keys(&mut m, &mut ed, &[esc()]);
+        typ(&mut m, &mut ed, "j.");
+        assert_eq!(ed.current_buffer().to_string(), "-ab!\n-cd!");
+    }
+
+    #[test]
+    fn s17_tilde_count_line() {
+        vi_normal!(ed, m, "ab\ncd", 0);
+        typ(&mut m, &mut ed, "5~");
+        assert_eq!(state(&ed), ("AB\ncd".into(), 1));
+    }
+
+    #[test]
+    fn s18_up_in_history_entry_lines() {
+        editor!(ed, ["x1\nx2", "y"]);
+        let mut m = keymap::Emacs::new();
+        typ(&mut m, &mut ed, "x");
+        keys(&mut m, &mut ed, &[key(KeyCode::Up)]);
+        assert_eq!(state(&ed), ("x1\nx2".into(), 5));
+        keys(&mut m, &mut ed, &[key(KeyCode::Up)]);
+        assert_eq!(state(&ed), ("x1\nx2".into(), 2));
+        keys(&mut m, &mut ed, &[key(KeyCode::Down)]);
+        assert_eq!(state(&ed), ("x1\nx2".into(), 5));
+        keys(&mut m, &mut ed, &[key(KeyCode::Down)]);
+        assert_eq!(state(&ed), ("x".into(), 1));
+    }
+
+    #[test]
+    fn s19_tab_column() {
+        editor!(ed, NO_HISTORY);
+        let mut m = keymap::Emacs::new();
+        ed.insert_str_after_cursor("\tx\nabcdefg").unwrap();
+        ed.move_cursor_to(8).unwrap(); // after "abcde"
+        keys(&mut m, &mut ed, &[key(KeyCode::Up)]);
+        assert_eq!(ed.cursor(), 2);
+    }
+
+    #[test]
+    fn s20_cw_last_word() {
+        vi_normal!(ed, m, "ab cd\nef", 3);
+        typ(&mut m, &mut ed, "cwX");
+        keys(&mut m, &mut ed, &[esc()]);
+        assert_eq!(ed.current_buffer().to_string(), "ab X\nef");
+    }
+
+    #[test]
+    fn s21_x_at_last_char_then_cursor() {
+        vi_normal!(ed, m, "ab\ncd", 1);
+        typ(&mut m, &mut ed, "x");
+        assert_eq!(state(&ed), ("a\ncd".into(), 0));
+        typ(&mut m, &mut ed, "x");
+        assert_eq!(state(&ed), ("\ncd".into(), 0));
+        typ(&mut m, &mut ed, "x");
+        assert_eq!(state(&ed), ("\ncd".into(), 0));
+    }
+}
+
+mod vi_lines3 {
+    use super::*;
+
+    #[test]
+    fn t01_yy_keeps_cursor() {
+        vi_normal!(ed, m, "abc\ndef", 6);
+        typ(&mut m, &mut ed, "yy");
+        assert_eq!(ed.cursor(), 6);
+    }
+
+    #[test]
+    fn t02_cc_undo() {
+        vi_normal!(ed, m, "abc\ndef\nghi", 5);
+        typ(&mut m, &mut ed, "ccxy");
+        keys(&mut m, &mut ed, &[esc()]);
+        assert_eq!(ed.current_buffer().to_string(), "abc\nxy\nghi");
+        typ(&mut m, &mut ed, "u");
+        assert_eq!(ed.current_buffer().to_string(), "abc\ndef\nghi");
+    }
+
+    #[test]
+    fn t03_dd_middle_undo_redo() {
+        vi_normal!(ed, m, "abc\ndef\nghi", 5);
+        typ(&mut m, &mut ed, "dd");
+        assert_eq!(state(&ed), ("abc\nghi".into(), 4));
+        typ(&mut m, &mut ed, "u");
+        assert_eq!(ed.current_buffer().to_string(), "abc\ndef\nghi");
+        keys(&mut m, &mut ed, &[ctrl('r')]);
+        assert_eq!(ed.current_buffer().to_string(), "abc\nghi");
+    }
+
+    #[test]
+    fn t04_o_dot_count() {
+        vi_normal!(ed, m, "abc", 0);
+        typ(&mut m, &mut ed, "ox");
+        keys(&mut m, &mut ed, &[esc()]);
+        typ(&mut m, &mut ed, "2.");
+        assert_eq!(ed.current_buffer().to_string(), "abc\nx\nx\nx");
+    }
+
+    #[test]
+    fn t05_insert_down_then_type_dot() {
+        editor!(ed, NO_HISTORY);
+        let mut m = keymap::Vi::new();
+        m.init(&mut ed);
+        ed.insert_str_after_cursor("ab\ncd").unwrap();
+        ed.move_cursor_to(1).unwrap();
+        keys(&mut m, &mut ed, &[key(KeyCode::Down)]);
+        assert_eq!(ed.cursor(), 4);
+        typ(&mut m, &mut ed, "X");
+        keys(&mut m, &mut ed, &[esc()]);
+        assert_eq!(ed.current_buffer().to_string(), "ab\ncXd");
+    }
+
+    #[test]
+    fn t06_j_cursor_on_space() {
+        vi_normal!(ed, m, "abc\n  def", 1);
+        typ(&mut m, &mut ed, "J");
+        assert_eq!(state(&ed), ("abc def".into(), 3));
+    }
+
+    #[test]
+    fn t07_p_empty_buffer_after_dd_redo() {
+        vi_normal!(ed, m, "a\nb", 2);
+        typ(&mut m, &mut ed, "ddP");
+        assert_eq!(state(&ed), ("b\na".into(), 0));
+    }
+
+    #[test]
+    fn t08_enter_normal_mode_then_undo() {
+        vi_normal!(ed, m, "ab \\", 1);
+        keys(&mut m, &mut ed, &[enter()]);
+        assert_eq!(state(&ed), ("ab \\\n".into(), 5));
+        typ(&mut m, &mut ed, "u");
+        assert_eq!(ed.current_buffer().to_string(), "ab \\");
+    }
+
+    #[test]
+    fn t09_k_first_line_vi_keeps_cursor() {
+        vi_normal!(ed, m, "abc\ndef", 1);
+        typ(&mut m, &mut ed, "k");
+        assert_eq!(ed.cursor(), 1);
+    }
+
+    #[test]
+    fn t10_up_oldest_history_first_line() {
+        editor!(ed, ["h1\nh2"]);
+        let mut m = keymap::Emacs::new();
+        keys(&mut m, &mut ed, &[key(KeyCode::Up), key(KeyCode::Up)]);
+        assert_eq!(state(&ed), ("h1\nh2".into(), 2));
+        ed.insert_str_after_cursor("X").unwrap();
+        keys(&mut m, &mut ed, &[key(KeyCode::Up)]);
+        // no older entry: should stay (and keep the edit)
+        assert_eq!(state(&ed), ("h1X\nh2".into(), 3));
+    }
+}
+
+struct TwoComp;
+impl Completer for TwoComp {
+    fn completions(&mut self, _start: &str) -> Vec<String> {
+        vec!["foo".into(), "bar".into()]
+    }
+}
+
+#[test]
+fn paste_closes_completion_list() {
+    // Tab after a paste completes the pasted word, not the next item of the
+    // old list (that would replace the pasted text).
+    editor!(ed, NO_HISTORY);
+    let mut m = keymap::Emacs::new();
+    m.handle_key(Key::new(KeyCode::Char('\t')), &mut ed, &mut TwoComp)
+        .unwrap();
+    m.handle_paste("xyz", &mut ed, &mut TwoComp).unwrap();
+    m.handle_key(Key::new(KeyCode::Char('\t')), &mut ed, &mut NoComp)
+        .unwrap();
+    assert_eq!(ed.current_buffer().to_string(), "xyz");
+}
+
+fn vi_jk() -> keymap::Vi {
+    let mut m = keymap::Vi::new();
+    m.set_esc_sequence('j', 'k', 1000);
+    m
+}
+
+#[test]
+fn vi_paste_is_not_esc_sequence() {
+    editor!(ed, NO_HISTORY);
+    let mut m = vi_jk();
+    m.init(&mut ed);
+    // typed j then pasted k, pasted j then typed k
+    typ(&mut m, &mut ed, "aj");
+    m.handle_paste("kxj", &mut ed, &mut NoComp).unwrap();
+    typ(&mut m, &mut ed, "k");
+    assert!(m.is_insert_mode());
+    assert_eq!(ed.current_buffer().to_string(), "ajkxjk");
+}
+
+#[test]
+fn vi_paste_repeats() {
+    editor!(ed, NO_HISTORY);
+    let mut m = vi_jk();
+    m.init(&mut ed);
+    m.handle_paste("fo\no", &mut ed, &mut NoComp).unwrap();
+    keys(&mut m, &mut ed, &[esc()]);
+    typ(&mut m, &mut ed, ".");
+    assert_eq!(ed.current_buffer().to_string(), "fo\nfo\noo");
+    // with a count
+    editor!(ed2, NO_HISTORY);
+    let mut m = vi_jk();
+    m.init(&mut ed2);
+    keys(&mut m, &mut ed2, &[esc()]);
+    typ(&mut m, &mut ed2, "3i");
+    m.handle_paste("ab", &mut ed2, &mut NoComp).unwrap();
+    keys(&mut m, &mut ed2, &[esc()]);
+    assert_eq!(ed2.current_buffer().to_string(), "ababab");
+}
+
+#[test]
+fn vi_paste_aborts_pending_command() {
+    vi_normal!(ed, m, "one two", 0);
+    typ(&mut m, &mut ed, "d");
+    m.handle_paste("X", &mut ed, &mut NoComp).unwrap();
+    // w is a motion, not the end of dw
+    typ(&mut m, &mut ed, "w");
+    assert_eq!(state(&ed), ("Xone two".into(), 5));
+    assert!(m.is_normal_mode());
+}
+
+#[test]
+fn vi_paste_after_movement_new_insert() {
+    // A paste after moving the cursor in insert mode is its own undo step.
+    editor!(ed, NO_HISTORY);
+    let mut m = vi_jk();
+    m.init(&mut ed);
+    typ(&mut m, &mut ed, "ab");
+    keys(&mut m, &mut ed, &[key(KeyCode::Left)]);
+    m.handle_paste("X", &mut ed, &mut NoComp).unwrap();
+    keys(&mut m, &mut ed, &[esc()]);
+    typ(&mut m, &mut ed, "u");
+    assert_eq!(ed.current_buffer().to_string(), "ab");
 }

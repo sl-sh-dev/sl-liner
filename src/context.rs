@@ -56,6 +56,12 @@ impl PasteState {
     /// Handle an event and the raw bytes it was parsed from.
     fn on_event(&mut self, event: &Event, raw: &[u8]) -> PasteAction {
         match event {
+            // Pasted text that looks like a paste start (or a new paste
+            // after a lost end) is kept.
+            Event::PasteStart if self.in_paste => {
+                self.bytes.extend_from_slice(raw);
+                PasteAction::Consumed
+            }
             Event::PasteStart => {
                 self.in_paste = true;
                 self.supported = true;
@@ -245,13 +251,15 @@ impl Context {
                     PasteAction::Consumed => {}
                     PasteAction::Done(text) => {
                         do_color = true;
-                        ed.insert_pasted(&text)?;
+                        self.keymap
+                            .handle_paste(&text, &mut ed, &mut *self.handler)?;
                     }
                 },
                 Some(Err(err)) if err.kind() == io::ErrorKind::WouldBlock => {
                     if let Some(text) = self.paste.timeout() {
                         do_color = true;
-                        ed.insert_pasted(&text)?;
+                        self.keymap
+                            .handle_paste(&text, &mut ed, &mut *self.handler)?;
                     } else if do_color {
                         ed.use_closure(true);
                         ed.display_term()?;
@@ -332,5 +340,22 @@ mod tests {
         assert_eq!(out, b"\x1B[?2004h");
         // Drop writes to the console (if there is one), must not panic.
         drop(guard);
+    }
+
+    #[test]
+    fn paste_start_in_paste_keeps_text() {
+        // Pasted text that looks like a paste start (or a new paste after a
+        // lost end) does not drop the text before it.
+        use sl_console::event::{Key, KeyCode};
+        let key = |c| Event::Key(Key::new(KeyCode::Char(c)));
+        let mut p = PasteState::default();
+        p.on_event(&Event::PasteStart, b"\x1B[200~");
+        p.on_event(&key('a'), b"a");
+        p.on_event(&Event::PasteStart, b"\x1B[200~");
+        p.on_event(&key('b'), b"b");
+        assert_eq!(
+            p.on_event(&Event::PasteEnd, b"\x1B[201~"),
+            PasteAction::Done("a\x1B[200~b".to_string())
+        );
     }
 }

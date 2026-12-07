@@ -80,13 +80,18 @@ where it was buggy (noted below).
   line, so the terminal marks pasted text.  Until the terminal has shown it
   supports bracketed paste (by sending a paste) the sequence is only
   recognized if no more input was already waiting when the first key was
-  read, after that typed keys that arrive together (a slow link) still work.
+  read, after that typed keys that arrive together (a slow link) still work
+  (so a paste the terminal does not mark, e.g. tmux `paste-buffer` without
+  `-p`, is then taken as typed keys).
 - Pasted text (with bracketed paste) is inserted as text in one step (one
   undo): a newline in it no longer enters the line (pasting several lines ran
   the first one) and a tab no longer completes.  Carriage returns become
-  newlines, other control chars (escape sequences) and trailing newlines are
-  dropped.  A paste whose end marker is lost ends after 2 seconds without
-  input.
+  newlines, other control chars and trailing newlines are dropped (only the
+  ESC of an escape sequence, `ESC[31m` is pasted as `[31m`).  A paste whose
+  end marker is lost ends after 2 seconds without input.  A paste closes the
+  completion list (Tab after it completes the pasted text).  In vi a paste
+  is part of the insert that `.` and a count repeat, is never part of the
+  esc sequence and ends a pending command (`d`, `r`...).
 - Vi: the esc sequence with a count (`3ijk`) deleted count chars instead of
   one and repeated the first key of the sequence, its first key was part of
   what `.` repeats, and undo after it removed the wrong text (the deletion was
@@ -169,7 +174,15 @@ Commands now work on the line the cursor is on in a buffer with newlines
 - Vi: `0`, `^` (first non-blank), `$`, `I` (first non-blank), `A`, `D`, `C`,
   `dd`, `cc`, `yy`, `h`, `l`, `x`, `s`, `r`, `~` and `f`/`t`/`F`/`T` work in
   the line, the cursor does not rest on a newline in normal mode.  `dd`/`yy`
-  then `p`/`P` put the line on a line of its own.  Added `o`, `O` and `J`.
+  then `p`/`P` put the line on a line of its own.  Added `o`, `O` and `J`
+  (with counts, `3J` is undone in one step).  Enter while a command is
+  pending (`d`, `f`...) ends it, `r` Enter splits the line.
+- Up on the first line (Down on the last) with no history entry to move to
+  keeps the cursor and the edits of a history entry.
+- Vi: `.` did not repeat `dd` or `cc` (it repeated the command before) and
+  `.` after `C` stayed in insert mode.  `dw`, `cw` and `yw` on the last word
+  of a line included the newline (joining the lines), `df`/`dt` with a char
+  that is not found deleted the char under the cursor.
 
 ### History file format
 
@@ -185,8 +198,9 @@ as several entries, as before).  Existing history files are read as before.
   `Buffer::remove_keep_register()` were added.
 - `Context::set_bracketed_paste()` (on by default) and
   `Editor::insert_pasted()`.
-- `KeyMap::after_newline()` (default does nothing), called when Enter
-  inserted a newline.
+- `KeyMap::before_newline()` and `KeyMap::after_newline()` (default do
+  nothing), called before Enter is handled and when it inserted a newline.
+- `KeyMap::handle_paste()`, `Context` calls it to insert pasted text.
 - `KeyMap::overrides_key()` (default `false`) lets a keymap handle keys that
   are otherwise shared bindings (Tab, Enter, Ctrl-R...).
 - `Editor::is_searching()` (incremental history search in progress).
@@ -202,7 +216,8 @@ as several entries, as before).  Existing history files are read as before.
   `move_up()` and `move_down()` work on the current line of a multi-line
   buffer.  Added `Editor::line_start()`, `line_end()`,
   `move_cursor_to_first_non_blank()`, `move_cursor_to_start_of_buffer()`,
-  `move_cursor_to_end_of_buffer()`, `delete_to_start_of_line()`,
+  `move_cursor_to_end_of_buffer()`, `line_start_of()`, `line_end_of()`,
+  `delete_to_start_of_line()`,
   `delete_to_end_of_line()`, `kill_line()`, `backward_kill_line()`,
   `insert_newline()` and `Buffer::register()`.
 

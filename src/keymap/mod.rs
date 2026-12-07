@@ -24,9 +24,29 @@ pub trait KeyMap {
         false
     }
 
+    /// Called when Enter (or Alt-Enter) is pressed, before the line is
+    /// evaluated or a newline inserted.  For instance Vi starts a new insert
+    /// (undo and repeat) after a cursor movement.
+    fn before_newline<'a>(&mut self, _editor: &mut Editor<'a>) {}
+
     /// Called after Enter inserted a newline (the line continues).  For
     /// instance Vi records it as part of an insert to repeat.
     fn after_newline<'a>(&mut self, _editor: &mut Editor<'a>) {}
+
+    /// Insert pasted text (bracketed paste), it is text and not keys (a
+    /// pasted newline does not end the line).  The default closes the
+    /// completion list and inserts the text, Vi also records it as part of an
+    /// insert to repeat.
+    fn handle_paste<'a>(
+        &mut self,
+        text: &str,
+        editor: &mut Editor<'a>,
+        _handler: &mut dyn Completer,
+    ) -> io::Result<()> {
+        editor.skip_completions_hint();
+        editor.insert_pasted(text)?;
+        editor.flush()
+    }
 
     fn handle_key<'a>(
         &mut self,
@@ -65,14 +85,18 @@ pub trait KeyMap {
             // Alt-Enter inserts a newline (at the cursor) without ending the
             // line.
             (KeyCode::Char('\n'), Some(KeyMod::Alt)) => {
+                self.before_newline(editor);
                 editor.insert_newline()?;
                 self.after_newline(editor);
             }
-            (KeyCode::Char('\n'), None) => match editor.enter()? {
-                Enter::Done => done = true,
-                Enter::NewlineInserted => self.after_newline(editor),
-                Enter::Other => {}
-            },
+            (KeyCode::Char('\n'), None) => {
+                self.before_newline(editor);
+                match editor.enter()? {
+                    Enter::Done => done = true,
+                    Enter::NewlineInserted => self.after_newline(editor),
+                    Enter::Other => {}
+                }
+            }
             (KeyCode::Char('f'), Some(KeyMod::Ctrl))
                 if editor.is_currently_showing_autosuggestion() =>
             {

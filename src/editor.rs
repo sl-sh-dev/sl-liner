@@ -534,7 +534,7 @@ impl<'a> Editor<'a> {
             let start = self.line_start_of(self.line_start() - 1);
             self.move_to_column_in_line(start)
         } else {
-            self.hist_buf_valid = false;
+            let old_loc = self.cur_history_loc;
             self.freshen_history();
             if self.new_buf.num_graphemes() > 0 {
                 match self.history_subset_loc {
@@ -563,10 +563,20 @@ impl<'a> Editor<'a> {
                     _ => (),
                 }
             }
-            self.hist_buf_valid = false;
-            cur_buf_mut!(self);
-            self.move_cursor_to_end_of_buffer()
+            self.show_history_loc(old_loc)
         }
+    }
+
+    /// Show the history entry moved to (or the new buffer) with the cursor at
+    /// the end, if there was no entry to move to (from old_loc) keep the
+    /// buffer, its edits and the cursor.
+    fn show_history_loc(&mut self, old_loc: Option<usize>) -> io::Result<()> {
+        if self.cur_history_loc == old_loc {
+            return self.display_term();
+        }
+        self.hist_buf_valid = false;
+        cur_buf_mut!(self);
+        self.move_cursor_to_end_of_buffer()
     }
 
     /// Move to the next line of a multi-line buffer, on the last line move
@@ -579,7 +589,7 @@ impl<'a> Editor<'a> {
             let start = self.line_end() + 1;
             self.move_to_column_in_line(start)
         } else {
-            self.hist_buf_valid = false;
+            let old_loc = self.cur_history_loc;
             if self.new_buf.num_graphemes() > 0 {
                 if let Some(i) = self.history_subset_loc {
                     if i + 1 < self.history_subset_index.len() {
@@ -598,9 +608,7 @@ impl<'a> Editor<'a> {
                     _ => self.history_fresh = false,
                 }
             }
-            self.hist_buf_valid = false;
-            cur_buf_mut!(self);
-            self.move_cursor_to_end_of_buffer()
+            self.show_history_loc(old_loc)
         }
     }
 
@@ -789,7 +797,7 @@ impl<'a> Editor<'a> {
 
     /// Start (grapheme index) of the line containing idx (lines of a
     /// multi-line buffer).
-    fn line_start_of(&self, idx: usize) -> usize {
+    pub fn line_start_of(&self, idx: usize) -> usize {
         let buf = cur_buf!(self);
         let mut i = idx.min(buf.num_graphemes());
         while i > 0 && !is_newline(buf.grapheme_before(i)) {
@@ -800,7 +808,7 @@ impl<'a> Editor<'a> {
 
     /// End of the line containing idx: the index of its newline or the end of
     /// the buffer.
-    fn line_end_of(&self, idx: usize) -> usize {
+    pub fn line_end_of(&self, idx: usize) -> usize {
         let buf = cur_buf!(self);
         let len = buf.num_graphemes();
         let mut i = idx.min(len);
