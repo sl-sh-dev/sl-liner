@@ -6,8 +6,8 @@ use crate::context::ColorClosure;
 use crate::cursor::CursorPosition;
 use crate::event::*;
 use crate::prompt::Prompt;
-use crate::{util, Completer, EditorRules, Terminal};
 use crate::{Buffer, Cursor};
+use crate::{Completer, EditorRules, Terminal, util};
 use crate::{History, Metrics};
 
 /// The core line editor. Displays and provides editing for history and the new buffer.
@@ -49,6 +49,10 @@ pub struct Editor<'a> {
     autosuggestion: Option<Buffer>,
 
     history_fresh: bool,
+
+    // More input was already waiting when the current key was read (pasted
+    // text or fast typing), see set_input_pending().
+    input_pending: bool,
 }
 
 macro_rules! cur_buf_mut {
@@ -102,7 +106,7 @@ impl<'a> Editor<'a> {
         let mut ed = Editor {
             prompt,
             editor_rules,
-            cursor: Cursor::new_with_divider(&*editor_rules),
+            cursor: Cursor::new_with_divider(editor_rules),
             new_buf: buffer.into(),
             hist_buf: Buffer::new(),
             hist_buf_valid: false,
@@ -118,6 +122,7 @@ impl<'a> Editor<'a> {
             history_subset_loc: None,
             autosuggestion: None,
             history_fresh: false,
+            input_pending: false,
         };
 
         if !ed.new_buf.is_empty() {
@@ -165,7 +170,36 @@ impl<'a> Editor<'a> {
         self.cursor.curr_grapheme()
     }
 
-    // XXX: Returning a bool to indicate doneness is a bit awkward, maybe change it
+    /// Set when more input is already waiting when a key is handled, i.e. the
+    /// key is part of pasted text or typed ahead.  [`Context`](crate::Context)
+    /// sets this before handing each key to the keymap.  Keymaps can use it to
+    /// avoid treating pasted text as commands (the Vi esc sequence for
+    /// instance).
+    pub fn set_input_pending(&mut self, pending: bool) {
+        self.input_pending = pending;
+    }
+
+    /// True if more input was waiting when the current key was read.
+    pub fn is_input_pending(&self) -> bool {
+        self.input_pending
+    }
+
+    /// Display the final state of the line (no autosuggestion, completions or
+    /// search, cursor at the end) and move to the next line.  Used when the
+    /// line is done (entered or aborted).
+    pub fn finish_line(&mut self) -> io::Result<()> {
+        self.history_fresh = false;
+        self.clear_search();
+        self.show_completions_hint = None;
+        self.cursor.move_cursor_to_end_of_line(cur_buf!(self));
+        self.display_term_with_autosuggest(false)?;
+        self.term.write_newline()?;
+        self.term.flush()
+    }
+
+    /// Handle the enter key, returns true if the line is done (the newline
+    /// rule says to evaluate it) or false if a newline was inserted (or a
+    /// completion list closed).
     pub fn handle_newline(&mut self) -> io::Result<bool> {
         self.history_fresh = false;
         if self.is_search() {
@@ -174,18 +208,17 @@ impl<'a> Editor<'a> {
         self.clear_search();
         if self.show_completions_hint.is_some() {
             self.show_completions_hint = None;
+            self.display_term()?;
             return Ok(false);
         }
 
         let buf = cur_buf_mut!(self);
         if self.editor_rules.evaluate_on_newline(buf) {
-            self.cursor.move_cursor_to_end_of_line(cur_buf!(self));
-            self.display_term_with_autosuggest(false)?;
-            self.term.write_newline()?;
-            self.show_completions_hint = None;
+            self.finish_line()?;
             Ok(true)
         } else {
-            buf.push('\n');
+            let pos = buf.num_graphemes();
+            buf.insert_str(pos, "\n");
             self.cursor.move_cursor_to_end_of_line(buf);
             self.display_term()?;
             Ok(false)
@@ -200,6 +233,16 @@ impl<'a> Editor<'a> {
     fn freshen_history(&mut self) {
         if !self.history_fresh && self.history.load_history(false).is_ok() {
             self.history_fresh = true;
+            // The reload may have changed the number of history items.
+            if self
+                .cur_history_loc
+                .is_some_and(|i| i >= self.history.len())
+            {
+                self.cur_history_loc = None;
+                self.hist_buf_valid = false;
+            }
+            self.history_subset_index.clear();
+            self.history_subset_loc = None;
         }
     }
 
@@ -312,15 +355,13 @@ impl<'a> Editor<'a> {
                 Some(x) if cur_buf!(self) == &Buffer::from(&completions[x][..]) => {
                     self.cursor.reset(cur_buf_mut!(self));
                 }
-                _ => self.delete_word_before_cursor(false)?,
+                _ => self.delete_word_before_cursor_no_display(),
             }
-            self.insert_str_after_cursor(&completions[i])?;
+            self.cursor
+                .insert_str_after_cursor(cur_buf_mut!(self), &completions[i]);
 
             self.show_completions_hint = Some((completions, Some(i)));
-        }
-        if self.show_completions_hint.is_some() {
-            self.display_term()?;
-            return Ok(());
+            return self.display_term();
         }
 
         let (word, completions) = {
@@ -344,7 +385,7 @@ impl<'a> Editor<'a> {
             Ok(())
         } else if completions.len() == 1 {
             self.show_completions_hint = None;
-            self.delete_word_before_cursor(false)?;
+            self.delete_word_before_cursor_no_display();
             self.insert_str_after_cursor(completions[0].as_ref())
         } else {
             let common_prefix = util::find_longest_common_prefix(
@@ -358,7 +399,7 @@ impl<'a> Editor<'a> {
                 let s = p.iter().cloned().collect::<String>();
 
                 if s.len() > word.len() && s.starts_with(word) {
-                    self.delete_word_before_cursor(false)?;
+                    self.delete_word_before_cursor_no_display();
                     return self.insert_str_after_cursor(s.as_ref());
                 }
             }
@@ -406,6 +447,14 @@ impl<'a> Editor<'a> {
             self.cursor.delete_until_cursor(cur_buf_mut!(self), start);
         }
         self.display_term()
+    }
+
+    /// Delete the word before the cursor (if the cursor is on it) for
+    /// completion, the caller updates the display.
+    fn delete_word_before_cursor_no_display(&mut self) {
+        if let Some((start, _)) = self.get_word_before_cursor(false) {
+            self.cursor.delete_until_cursor(cur_buf_mut!(self), start);
+        }
     }
 
     /// Clears the screen then prints the prompt and current buffer.
@@ -463,7 +512,7 @@ impl<'a> Editor<'a> {
             self.hist_buf_valid = false;
             if self.new_buf.num_graphemes() > 0 {
                 if let Some(i) = self.history_subset_loc {
-                    if i < self.history_subset_index.len() - 1 {
+                    if i + 1 < self.history_subset_index.len() {
                         self.history_subset_loc = Some(i + 1);
                         self.cur_history_loc = Some(self.history_subset_index[i + 1]);
                     } else {
@@ -475,7 +524,7 @@ impl<'a> Editor<'a> {
                 }
             } else {
                 match self.cur_history_loc.take() {
-                    Some(i) if i < self.history.len() - 1 => self.cur_history_loc = Some(i + 1),
+                    Some(i) if i + 1 < self.history.len() => self.cur_history_loc = Some(i + 1),
                     _ => self.history_fresh = false,
                 }
             }
@@ -522,13 +571,13 @@ impl<'a> Editor<'a> {
                 Some(f) if f.is_lowercase() => {
                     self.cursor.delete_after_cursor(buf_mut);
                     self.insert_str_after_cursor(
-                        &*(f.to_uppercase().collect::<String>() + c.as_str()),
+                        &(f.to_uppercase().collect::<String>() + c.as_str()),
                     )
                 }
                 Some(f) if f.is_uppercase() => {
                     self.cursor.delete_after_cursor(buf_mut);
                     self.insert_str_after_cursor(
-                        &*(f.to_lowercase().collect::<String>() + c.as_str()),
+                        &(f.to_lowercase().collect::<String>() + c.as_str()),
                     )
                 }
                 _ => self.move_cursor_right(1),
@@ -599,9 +648,21 @@ impl<'a> Editor<'a> {
 
     /// Deletes every character from the cursor until the given position. Does not register as an
     /// action in the undo/redo buffer or in the buffer's register.
+    ///
+    /// Note that this will confuse undo/redo if there are recorded changes
+    /// after the deleted text, see [`Editor::delete_until_keep_register`].
     pub fn delete_until_silent(&mut self, position: usize) -> io::Result<()> {
         self.cursor
             .delete_until_silent(cur_buf_mut!(self), position);
+        self.display_term()
+    }
+
+    /// Deletes every character from the cursor until the given position.  The
+    /// deletion can be undone but the deleted text does not go into the
+    /// register (paste buffer).
+    pub fn delete_until_keep_register(&mut self, position: usize) -> io::Result<()> {
+        self.cursor
+            .delete_until_keep_register(cur_buf_mut!(self), position);
         self.display_term()
     }
 
@@ -749,13 +810,13 @@ impl<'a> Editor<'a> {
             let suffix = self.prompt.suffix();
             format!(
                 "{}(search)'{}{}{}` ({}/{}):{} ",
-                &prefix,
+                prefix,
                 color,
                 self.current_buffer(),
                 color::Reset.fg_str(),
                 hplace,
                 self.history_subset_index.len(),
-                &suffix
+                suffix
             )
         } else {
             self.prompt.to_string()
@@ -770,24 +831,28 @@ impl<'a> Editor<'a> {
         let prompt = self.get_prompt();
         let buf = cur_buf!(self);
         let is_search = self.is_search();
+        let autosuggestion = if show_autosuggest {
+            self.autosuggestion.as_ref()
+        } else {
+            None
+        };
 
-        let metrics = Metrics::new(&prompt, buf, &self.cursor, self.autosuggestion.as_ref())?;
         self.cursor.pre_display_adjustment(buf);
+        let metrics = Metrics::new(&prompt, buf, &self.cursor, autosuggestion)?;
         self.term.clear_after_cursor()?;
+        // Keep the completion list (and the line) on the screen, the display
+        // can not move the cursor above the top of the screen.
+        let (_, term_rows) = util::terminal_size()?;
+        let max_completion_rows = term_rows.saturating_sub(metrics.num_rows()).max(1);
         let completion_lines = self
             .term
-            .maybe_write_completions(self.show_completions_hint.as_ref())?;
+            .maybe_write_completions(self.show_completions_hint.as_ref(), max_completion_rows)?;
 
         // Write the prompt
         self.term.write_prompt(&prompt)?;
 
-        self.term.show_lines(
-            buf,
-            self.autosuggestion.as_ref(),
-            show_autosuggest,
-            metrics,
-            is_search,
-        )?;
+        self.term
+            .show_lines(buf, autosuggestion, metrics, is_search)?;
 
         self.term.display(metrics, completion_lines)?;
 
@@ -1090,5 +1155,239 @@ mod tests {
             "\u{1f469}\u{200d}\u{1f4bb} start here_right",
             String::from(ed)
         );
+    }
+
+    fn new_editor<'a>(
+        out: &'a mut Vec<u8>,
+        history: &'a mut History,
+        buf: &'a mut String,
+        rules: &'a DefaultEditorRules<crate::DefaultWordDivideRule, crate::DefaultNewlineRule>,
+    ) -> Editor<'a> {
+        Editor::new(out, Prompt::from("$ "), None, history, buf, rules).unwrap()
+    }
+
+    /// The output after the last redraw (clear after cursor).
+    fn last_redraw(out: &[u8]) -> String {
+        let s = String::from_utf8_lossy(out).into_owned();
+        match s.rfind("\x1B[J") {
+            Some(i) => s[i..].to_string(),
+            None => s,
+        }
+    }
+
+    #[test]
+    fn test_newline_hides_autosuggestion() {
+        let mut out = Vec::new();
+        let mut history = History::new();
+        history.push("hello world").unwrap();
+        let mut buf = String::new();
+        let rules = DefaultEditorRules::default();
+        {
+            let mut ed = new_editor(&mut out, &mut history, &mut buf, &rules);
+            ed.insert_str_after_cursor("hello").unwrap();
+            assert!(ed.is_currently_showing_autosuggestion());
+            assert!(ed.handle_newline().unwrap());
+            assert_eq!(String::from(ed), "hello");
+        }
+        let last = last_redraw(&out);
+        assert!(!last.contains("world"), "{:?}", last);
+        // The cursor is put after the text (no movement) and the line ended.
+        assert!(
+            last.ends_with("$ hello\r\x1B[7C\x1B[39m\x1B[49m\r\n"),
+            "{:?}",
+            last
+        );
+    }
+
+    #[test]
+    fn test_backslash_newline() {
+        // Issue #21, after backslash enter the cursor is on the new line.
+        let mut out = Vec::new();
+        let mut history = History::new();
+        let mut buf = String::new();
+        let rules = DefaultEditorRules::default();
+        {
+            let mut ed = new_editor(&mut out, &mut history, &mut buf, &rules);
+            ed.insert_str_after_cursor("echo \\").unwrap();
+            assert!(!ed.handle_newline().unwrap());
+            assert_eq!(ed.current_buffer().to_string(), "echo \\\n");
+            assert_eq!(ed.cursor(), 7);
+            // The inserted newline can be undone.
+            ed.undo();
+            assert_eq!(ed.current_buffer().to_string(), "echo \\");
+        }
+        let s = String::from_utf8_lossy(&out).into_owned();
+        // The redraw after the newline: the empty second line is indented by
+        // the prompt width and the cursor is put there.
+        assert!(s.contains("$ echo \\\r\n\x1B[2C\r\x1B[2C"), "{:?}", s);
+    }
+
+    #[test]
+    fn test_finish_line_with_completions() {
+        let mut out = Vec::new();
+        let mut history = History::new();
+        let mut buf = String::new();
+        let rules = DefaultEditorRules::default();
+        let mut completer = crate::BasicCompleter::new(vec!["apple", "apricot", "banana"]);
+        {
+            let mut ed = new_editor(&mut out, &mut history, &mut buf, &rules);
+            ed.insert_str_after_cursor("a").unwrap();
+            // Common prefix.
+            ed.complete(&mut completer).unwrap();
+            assert_eq!(ed.current_buffer().to_string(), "ap");
+            // Show the list.
+            ed.complete(&mut completer).unwrap();
+            assert_eq!(ed.current_buffer().to_string(), "ap");
+            // Cycle through them.
+            ed.complete(&mut completer).unwrap();
+            assert_eq!(ed.current_buffer().to_string(), "apple");
+            ed.complete(&mut completer).unwrap();
+            assert_eq!(ed.current_buffer().to_string(), "apricot");
+            ed.complete(&mut completer).unwrap();
+            assert_eq!(ed.current_buffer().to_string(), "apple");
+            // Enter closes the list without finishing the line.
+            assert!(!ed.handle_newline().unwrap());
+            ed.finish_line().unwrap();
+        }
+        let s = String::from_utf8_lossy(&out).into_owned();
+        assert!(s.contains("apple    apricot\r\n$ ap"), "{:?}", s);
+        // Each cycle redraws once: up past the list row and redraw it.
+        assert!(
+            s.contains("\x1B[1A\r\x1B[J\x1B[38;5;0m\x1B[48;5;7mapple"),
+            "{:?}",
+            s
+        );
+        let last = last_redraw(&out);
+        assert!(!last.contains("apricot"), "{:?}", last);
+        assert!(last.ends_with("\r\n"));
+    }
+
+    #[test]
+    fn test_single_completion() {
+        let mut out = Vec::new();
+        let mut history = History::new();
+        let mut buf = String::new();
+        let rules = DefaultEditorRules::default();
+        let mut completer = crate::BasicCompleter::new(vec!["banana"]);
+        let mut ed = new_editor(&mut out, &mut history, &mut buf, &rules);
+        ed.insert_str_after_cursor("eat ba").unwrap();
+        ed.complete(&mut completer).unwrap();
+        assert_eq!(ed.current_buffer().to_string(), "eat banana");
+        // No completions.
+        ed.insert_str_after_cursor(" x").unwrap();
+        ed.complete(&mut completer).unwrap();
+        assert_eq!(String::from(ed), "eat banana x");
+    }
+
+    #[test]
+    fn test_history_navigation() {
+        let mut out = Vec::new();
+        let mut history = History::new();
+        for h in ["one", "two", "three"] {
+            history.push(h).unwrap();
+        }
+        let mut buf = String::new();
+        let rules = DefaultEditorRules::default();
+        let mut ed = new_editor(&mut out, &mut history, &mut buf, &rules);
+        ed.move_up().unwrap();
+        assert_eq!(ed.current_buffer().to_string(), "three");
+        ed.move_up().unwrap();
+        ed.move_up().unwrap();
+        ed.move_up().unwrap();
+        assert_eq!(ed.current_buffer().to_string(), "one");
+        assert_eq!(ed.current_history_location(), Some(0));
+        // Editing history does not change it.
+        ed.insert_str_after_cursor("!").unwrap();
+        assert_eq!(ed.current_buffer().to_string(), "one!");
+        ed.move_down().unwrap();
+        ed.move_down().unwrap();
+        ed.move_down().unwrap();
+        assert_eq!(ed.current_history_location(), None);
+        assert_eq!(ed.current_buffer().to_string(), "");
+        ed.move_down().unwrap();
+        assert_eq!(ed.current_history_location(), None);
+        ed.move_to_start_of_history().unwrap();
+        assert_eq!(ed.current_buffer().to_string(), "one");
+        ed.move_to_end_of_history().unwrap();
+        assert_eq!(ed.current_buffer().to_string(), "");
+        // Prefix search.
+        ed.insert_str_after_cursor("t").unwrap();
+        ed.move_up().unwrap();
+        assert_eq!(ed.current_buffer().to_string(), "three");
+        ed.move_up().unwrap();
+        assert_eq!(ed.current_buffer().to_string(), "two");
+        ed.move_down().unwrap();
+        ed.move_down().unwrap();
+        assert_eq!(ed.current_buffer().to_string(), "t");
+        assert_eq!(String::from(ed), "t");
+    }
+
+    #[test]
+    fn test_history_shrinks_on_reload() {
+        // A reload of a shared history file that has fewer items must not
+        // leave the editor pointing past the end of history.
+        let mut tmp = std::env::temp_dir();
+        tmp.push(format!("sl_liner_shrink_{}.txt", std::process::id()));
+        let _ = std::fs::remove_file(&tmp);
+        std::fs::write(&tmp, "one\ntwo\nthree\n").unwrap();
+        let mut history = History::new();
+        history.set_file_name_and_load_history(&tmp).unwrap();
+        let mut out = Vec::new();
+        let mut buf = String::new();
+        let rules = DefaultEditorRules::default();
+        {
+            let mut ed = new_editor(&mut out, &mut history, &mut buf, &rules);
+            ed.move_up().unwrap();
+            assert_eq!(ed.current_history_location(), Some(2));
+            // Another process compacts the file.
+            std::fs::write(&tmp, "one\n").unwrap();
+            ed.history_fresh = false;
+            ed.freshen_history();
+            assert_eq!(ed.current_history_location(), None);
+            ed.move_up().unwrap();
+            assert_eq!(ed.current_buffer().to_string(), "one");
+        }
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn test_search() {
+        let mut out = Vec::new();
+        let mut history = History::new();
+        for h in ["cargo build", "ls", "cargo test"] {
+            history.push(h).unwrap();
+        }
+        let mut buf = String::new();
+        let rules = DefaultEditorRules::default();
+        let mut ed = new_editor(&mut out, &mut history, &mut buf, &rules);
+        ed.search(false).unwrap();
+        ed.insert_str_after_cursor("cargo").unwrap();
+        assert!(ed.is_currently_showing_autosuggestion());
+        // Newest match first, then older.
+        ed.search(false).unwrap();
+        ed.accept_autosuggestion().unwrap();
+        assert_eq!(ed.current_buffer().to_string(), "cargo build");
+        // Enter during a search accepts the match.
+        ed.current_buffer_mut().truncate(0);
+        ed.move_cursor_to_start_of_line().unwrap();
+        ed.search(false).unwrap();
+        ed.insert_str_after_cursor("test").unwrap();
+        assert!(ed.handle_newline().unwrap());
+        assert_eq!(String::from(ed), "cargo test");
+    }
+
+    #[test]
+    fn test_flip_case() {
+        let mut out = Vec::new();
+        let mut history = History::new();
+        let mut buf = String::new();
+        let rules = DefaultEditorRules::default();
+        let mut ed = new_editor(&mut out, &mut history, &mut buf, &rules);
+        ed.insert_str_after_cursor("aB1\u{e9}").unwrap();
+        ed.move_cursor_to_start_of_line().unwrap();
+        for _ in 0..5 {
+            ed.flip_case().unwrap();
+        }
+        assert_eq!(String::from(ed), "Ab1\u{c9}");
     }
 }

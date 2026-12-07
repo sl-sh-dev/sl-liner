@@ -1,7 +1,6 @@
 use crate::grapheme_iter::GraphemeIter;
-use std::fmt::{self, Write as FmtWrite};
+use std::fmt;
 use std::io::{self, Write};
-use std::iter::FromIterator;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
@@ -16,6 +15,14 @@ pub enum Action {
 }
 
 impl Action {
+    /// Number of graphemes in text, start and the cursor positions are grapheme
+    /// indexes (not byte offsets).
+    fn grapheme_len(text: &str) -> usize {
+        text.graphemes(true).count()
+    }
+
+    /// Apply this action to buf (redo), returns the cursor position the action
+    /// leaves (start of the change) or None for group markers.
     pub fn do_on(&self, buf: &mut Buffer) -> Option<usize> {
         match *self {
             Action::Insert { start, ref text } => {
@@ -23,23 +30,28 @@ impl Action {
                 Some(start)
             }
             Action::Remove { start, ref text } => {
-                let len = text.len();
-                buf.remove_raw(start, start + len, false);
-                if len > start {
-                    Some(0)
-                } else {
-                    Some(start - len)
-                }
+                buf.remove_raw(
+                    start,
+                    start + Self::grapheme_len(text),
+                    RemoveMode::Unrecorded,
+                );
+                Some(start)
             }
             Action::Noop { start } => Some(start),
             Action::StartGroup | Action::EndGroup => None,
         }
     }
 
+    /// Revert this action on buf, returns the cursor position the action was
+    /// done at or None for group markers.
     pub fn undo(&self, buf: &mut Buffer) -> Option<usize> {
         match *self {
             Action::Insert { start, ref text } => {
-                buf.remove_raw(start, start + text.len(), false);
+                buf.remove_raw(
+                    start,
+                    start + Self::grapheme_len(text),
+                    RemoveMode::Unrecorded,
+                );
                 Some(start)
             }
             Action::Remove { start, ref text } => {
@@ -52,14 +64,28 @@ impl Action {
     }
 }
 
+/// How a removal is recorded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RemoveMode {
+    /// Not recorded for undo and does not change the register.
+    Unrecorded,
+    /// Recorded for undo and the removed text goes to the register.
+    Recorded,
+    /// Recorded for undo but the register is left alone.
+    RecordedKeepRegister,
+}
+
 /// A buffer for text in the line editor.
 ///
 /// It keeps track of each action performed on it for use with undo/redo.
 #[derive(Debug, Clone)]
 pub struct Buffer {
     data: String,
-    actions: Vec<Action>,
-    undone_actions: Vec<Action>,
+    // Recorded actions with the byte offset they were done at.  Undo/redo use
+    // the byte offset, the grapheme index of a position can change when an
+    // edit merges or splits graphemes (combining chars, flags, ZWJ sequences).
+    actions: Vec<(Action, usize)>,
+    undone_actions: Vec<(Action, usize)>,
     register: Option<String>,
     curr_num_graphemes: usize,
     grapheme_indices: Vec<usize>,
@@ -93,11 +119,7 @@ impl<'a> From<&'a str> for Buffer {
 
 impl fmt::Display for Buffer {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        let chars = self.data.chars();
-        for c in chars {
-            f.write_char(c)?;
-        }
-        Ok(())
+        f.write_str(&self.data)
     }
 }
 
@@ -140,11 +162,11 @@ impl Buffer {
     }
 
     pub fn start_undo_group(&mut self) {
-        self.actions.push(Action::StartGroup);
+        self.actions.push((Action::StartGroup, 0));
     }
 
     pub fn end_undo_group(&mut self) {
-        self.actions.push(Action::EndGroup);
+        self.actions.push((Action::EndGroup, 0));
     }
 
     pub fn undo(&mut self) -> Option<usize> {
@@ -153,11 +175,11 @@ impl Buffer {
         let mut old_cursor_pos = None;
         let mut group_nest = 0;
         let mut group_count = 0;
-        while let Some(act) = self.actions.pop() {
-            self.undone_actions.push(act.clone());
-            if let Some(pos) = act.undo(self) {
+        while let Some((act, byte)) = self.actions.pop() {
+            if let Some(pos) = self.undo_at(&act, byte) {
                 old_cursor_pos = Some(pos)
             }
+            self.undone_actions.push((act.clone(), byte));
             match act {
                 EndGroup => {
                     group_nest += 1;
@@ -182,11 +204,11 @@ impl Buffer {
         let mut old_cursor_pos = None;
         let mut group_nest = 0;
         let mut group_count = 0;
-        while let Some(act) = self.undone_actions.pop() {
-            if let Some(pos) = act.do_on(self) {
+        while let Some((act, byte)) = self.undone_actions.pop() {
+            if let Some(pos) = self.redo_at(&act, byte) {
                 old_cursor_pos = Some(pos)
             }
-            self.actions.push(act.clone());
+            self.actions.push((act.clone(), byte));
             match act {
                 StartGroup => {
                     group_nest += 1;
@@ -214,9 +236,71 @@ impl Buffer {
         true
     }
 
-    fn push_action(&mut self, act: Action) {
-        self.actions.push(act);
+    /// Record act, done at byte offset byte.
+    fn push_action(&mut self, act: Action, byte: usize) {
+        self.actions.push((act, byte));
         self.undone_actions.clear();
+    }
+
+    /// Byte offset of grapheme idx (the end of the data if past the end).
+    fn byte_offset(&self, idx: usize) -> usize {
+        self.grapheme_indices
+            .get(idx)
+            .copied()
+            .unwrap_or(self.data.len())
+    }
+
+    /// Index of the grapheme that starts at (or first after) byte.
+    fn grapheme_at_byte(&self, byte: usize) -> usize {
+        self.grapheme_indices.partition_point(|&o| o < byte)
+    }
+
+    /// Remove text at byte if it is there.
+    fn remove_text_at(&mut self, byte: usize, text: &str) {
+        if self.data.get(byte..).is_some_and(|d| d.starts_with(text)) {
+            self.data.replace_range(byte..byte + text.len(), "");
+            self.recompute_size();
+        }
+    }
+
+    /// Insert text at byte if it is a valid position.
+    fn insert_text_at(&mut self, byte: usize, text: &str) {
+        if self.data.is_char_boundary(byte) {
+            self.data.insert_str(byte, text);
+            self.recompute_size();
+        }
+    }
+
+    /// Undo a recorded action done at byte, returns the cursor position.
+    fn undo_at(&mut self, act: &Action, byte: usize) -> Option<usize> {
+        match act {
+            Action::Insert { text, .. } => {
+                self.remove_text_at(byte, text);
+                Some(self.grapheme_at_byte(byte))
+            }
+            Action::Remove { text, .. } => {
+                self.insert_text_at(byte, text);
+                Some(self.grapheme_at_byte(byte))
+            }
+            Action::Noop { start } => Some(*start),
+            Action::StartGroup | Action::EndGroup => None,
+        }
+    }
+
+    /// Redo a recorded action done at byte, returns the cursor position.
+    fn redo_at(&mut self, act: &Action, byte: usize) -> Option<usize> {
+        match act {
+            Action::Insert { text, .. } => {
+                self.insert_text_at(byte, text);
+                Some(self.grapheme_at_byte(byte))
+            }
+            Action::Remove { text, .. } => {
+                self.remove_text_at(byte, text);
+                Some(self.grapheme_at_byte(byte))
+            }
+            Action::Noop { start } => Some(*start),
+            Action::StartGroup | Action::EndGroup => None,
+        }
     }
 
     pub fn is_last_arg_newline(&self) -> bool {
@@ -230,11 +314,10 @@ impl Buffer {
         last == "\n" || (last == "\r" && next_last == "\n")
     }
 
+    /// The last whitespace separated word of the buffer (like a shell's last
+    /// argument).
     pub fn last_arg(&self) -> Option<&str> {
-        self.data
-            .split_word_bounds()
-            .filter(|s| !s.trim().is_empty())
-            .last()
+        self.data.split_whitespace().next_back()
     }
 
     pub fn num_lines(&self) -> usize {
@@ -250,15 +333,16 @@ impl Buffer {
     }
 
     pub fn num_bytes(&self) -> usize {
-        self.data.as_bytes().len()
+        self.data.len()
     }
 
     fn get_grapheme(&self, cursor: usize) -> Option<&str> {
         GraphemeIter::new(&self.data, &self.grapheme_indices, 0, self.num_graphemes()).get(cursor)
     }
 
+    /// The grapheme before position cursor, None if cursor is 0 or past the end.
     pub fn grapheme_before(&self, cursor: usize) -> Option<&str> {
-        self.get_grapheme(cursor - 1)
+        cursor.checked_sub(1).and_then(|c| self.get_grapheme(c))
     }
 
     pub fn grapheme_after(&self, cursor: usize) -> Option<&str> {
@@ -267,16 +351,27 @@ impl Buffer {
 
     /// Returns the graphemes removed. Does not register as an action in the undo/redo
     /// buffer or in the buffer's register.
+    ///
+    /// Note that this will confuse undo/redo if there are recorded actions
+    /// after start.
     pub fn remove_unrecorded(&mut self, start: usize, end: usize) {
-        self.remove_raw(start, end, false);
+        self.remove_raw(start, end, RemoveMode::Unrecorded);
     }
 
+    /// Remove graphemes start..end, the removed text goes into the register.
     /// Returns the number of graphemes removed.
     pub fn remove(&mut self, start: usize, end: usize) -> usize {
         let orig_len = self.num_graphemes();
-        self.remove_raw(start, end, true);
-        let new_len = self.num_graphemes();
-        orig_len - new_len
+        self.remove_raw(start, end, RemoveMode::Recorded);
+        orig_len - self.num_graphemes()
+    }
+
+    /// Remove graphemes start..end without changing the register (it is still
+    /// recorded for undo).  Returns the number of graphemes removed.
+    pub fn remove_keep_register(&mut self, start: usize, end: usize) -> usize {
+        let orig_len = self.num_graphemes();
+        self.remove_raw(start, end, RemoveMode::RecordedKeepRegister);
+        orig_len - self.num_graphemes()
     }
 
     /// Insert contents of register to the right or to the left of the provided start index in the
@@ -289,27 +384,27 @@ impl Buffer {
         right: bool,
     ) -> usize {
         let mut inserted = 0;
-        if let Some(text) = self.register.as_ref() {
-            if !text.is_empty() {
-                let orig_len = self.num_graphemes();
-                if orig_len > idx && right {
-                    // insert to right of cursor
-                    idx += 1;
-                }
-
-                let text = if count > 1 {
-                    let mut full_text = String::with_capacity(text.len() * count);
-                    for _i in 0..count {
-                        full_text.push_str(text);
-                    }
-                    full_text
-                } else {
-                    text.to_owned()
-                };
-                self.insert_action(Action::Insert { start: idx, text });
-                let new_len = self.num_graphemes();
-                inserted = new_len - orig_len;
+        if let Some(text) = self.register.as_ref()
+            && !text.is_empty()
+        {
+            let orig_len = self.num_graphemes();
+            if orig_len > idx && right {
+                // insert to right of cursor
+                idx += 1;
             }
+
+            let text = if count > 1 {
+                let mut full_text = String::with_capacity(text.len() * count);
+                for _i in 0..count {
+                    full_text.push_str(text);
+                }
+                full_text
+            } else {
+                text.to_owned()
+            };
+            self.insert_action(Action::Insert { start: idx, text });
+            let new_len = self.num_graphemes();
+            inserted = new_len - orig_len;
         }
         inserted
     }
@@ -331,9 +426,14 @@ impl Buffer {
         self.insert_str(start, &text)
     }
 
+    /// Do act and record it for undo.
     pub fn insert_action(&mut self, act: Action) {
+        let byte = match act {
+            Action::Insert { start, .. } | Action::Remove { start, .. } => self.byte_offset(start),
+            _ => 0,
+        };
         act.do_on(self);
-        self.push_action(act);
+        self.push_action(act, byte);
     }
 
     pub fn append_buffer(&mut self, other: &Buffer) -> usize {
@@ -347,15 +447,15 @@ impl Buffer {
         self.insert_str(0, &other.data)
     }
 
-    pub fn range_graphemes_all(&self) -> GraphemeIter {
+    pub fn range_graphemes_all(&self) -> GraphemeIter<'_> {
         GraphemeIter::new(&self.data, &self.grapheme_indices, 0, self.num_graphemes())
     }
 
-    pub fn range_graphemes_until(&self, until: usize) -> GraphemeIter {
+    pub fn range_graphemes_until(&self, until: usize) -> GraphemeIter<'_> {
         GraphemeIter::new(&self.data, &self.grapheme_indices, 0, until)
     }
 
-    pub fn range_graphemes_from(&self, start: usize) -> GraphemeIter {
+    pub fn range_graphemes_from(&self, start: usize) -> GraphemeIter<'_> {
         GraphemeIter::new(
             &self.data,
             &self.grapheme_indices,
@@ -364,38 +464,28 @@ impl Buffer {
         )
     }
 
+    /// Graphemes start..end as a string slice (clamped to the buffer).
     pub fn range(&self, start: usize, end: usize) -> &str {
-        if start == 0 && end >= self.curr_num_graphemes {
-            self.range_graphemes_all().slice()
-        } else if self.data.is_empty() || start == end {
-            GraphemeIter::default().slice()
-        } else {
-            GraphemeIter::new(&self.data, &self.grapheme_indices, start, end).slice()
-        }
+        self.range_graphemes(start, end).slice()
     }
 
-    pub fn range_graphemes(&self, start: usize, end: usize) -> GraphemeIter {
-        if start == 0 && end >= self.curr_num_graphemes {
-            self.range_graphemes_all()
-        } else if self.data.is_empty() || start == end {
-            GraphemeIter::default()
-        } else {
-            GraphemeIter::new(&self.data, &self.grapheme_indices, start, end)
-        }
+    /// Iterator over graphemes start..end (clamped to the buffer).
+    pub fn range_graphemes(&self, start: usize, end: usize) -> GraphemeIter<'_> {
+        GraphemeIter::new(&self.data, &self.grapheme_indices, start, end)
     }
 
+    /// Display width of each line (split on '\n' like [`Buffer::lines`]) up
+    /// to grapheme until.  Text ending with a newline has a final empty line.
     pub fn line_width_until(&self, until: usize) -> impl Iterator<Item = usize> + '_ {
         self.range_graphemes(0, until)
             .slice()
-            .lines()
+            .split('\n')
             .map(|line| line.width())
     }
 
+    /// Display width of each line (split on '\n' like [`Buffer::lines`]).
     pub fn line_widths(&self) -> impl Iterator<Item = usize> + '_ {
-        self.range_graphemes_all()
-            .slice()
-            .lines()
-            .map(|line| line.width())
+        self.lines().map(|line| line.width())
     }
 
     pub fn truncate(&mut self, num: usize) {
@@ -421,12 +511,12 @@ impl Buffer {
         W: Write,
     {
         let mut ret = 0;
-        if self.curr_num_graphemes != 0 {
-            if let Some(&offset) = self.grapheme_indices.get(after) {
-                let bytes = &self.data.as_bytes()[offset..];
-                out.write_all(bytes)?;
-                ret = bytes.len();
-            }
+        if self.curr_num_graphemes != 0
+            && let Some(&offset) = self.grapheme_indices.get(after)
+        {
+            let bytes = &self.data.as_bytes()[offset..];
+            out.write_all(bytes)?;
+            ret = bytes.len();
         }
         Ok(ret)
     }
@@ -449,7 +539,7 @@ impl Buffer {
     /// done after an insert/remove for two reasons:
     /// 1. the number of graphemes may change
     /// 2. knowing the length of the buffer in graphemes is an important
-    /// constant for callers to reference.
+    ///    constant for callers to reference.
     fn recompute_size(&mut self) {
         if self.data.is_empty() {
             self.curr_num_graphemes = 0;
@@ -466,41 +556,26 @@ impl Buffer {
         self.recompute_size();
     }
 
-    fn remove_raw(&mut self, start: usize, end: usize, save_action: bool) {
-        let mut logged_action = false;
-        if !self.data.is_empty() && start != end {
-            if start == 0 && end == self.num_graphemes() {
-                let str = self.data.to_owned();
-                self.data.clear();
-                if save_action {
-                    self.register = Some(str.to_owned());
-                    self.push_action(Action::Remove { start, text: str });
-                    logged_action = true;
-                }
-            } else {
-                let start_opt = self.grapheme_indices.get(start);
-                let len = self.data.len();
-                let end_opt = if end >= self.num_graphemes() {
-                    Some(&len)
-                } else {
-                    self.grapheme_indices.get(end)
-                };
-
-                if let (Some(start_idx), Some(end_idx)) = (start_opt, end_opt) {
-                    let drain = self.data.drain(start_idx..end_idx);
-                    if save_action {
-                        let str = drain.collect::<String>();
-                        self.register = Some(str.to_owned());
-                        self.push_action(Action::Remove { start, text: str });
-                        logged_action = true;
-                    }
-                }
-            }
-        }
-        if !logged_action && save_action {
-            self.push_action(Action::Noop { start });
-        } else {
+    fn remove_raw(&mut self, start: usize, end: usize, mode: RemoveMode) {
+        let num_graphemes = self.num_graphemes();
+        let end = end.min(num_graphemes);
+        if start < end {
+            let start_idx = self.grapheme_indices[start];
+            let end_idx = self
+                .grapheme_indices
+                .get(end)
+                .copied()
+                .unwrap_or(self.data.len());
+            let text: String = self.data.drain(start_idx..end_idx).collect();
             self.recompute_size();
+            if mode == RemoveMode::Recorded {
+                self.register = Some(text.clone());
+            }
+            if mode != RemoveMode::Unrecorded {
+                self.push_action(Action::Remove { start, text }, start_idx);
+            }
+        } else if mode != RemoveMode::Unrecorded {
+            self.push_action(Action::Noop { start }, 0);
         }
     }
 
@@ -549,24 +624,12 @@ impl Buffer {
 
     /// Returns the first grapheme of the buffer or None if empty.
     pub fn first(&self) -> Option<&str> {
-        let mut ret = None;
-        if !self.data.is_empty() {
-            if let Some(str) = self.range_graphemes_all().next() {
-                ret = Some(str)
-            }
-        }
-        ret
+        self.range_graphemes_all().next()
     }
 
     /// Returns the last grapheme of the buffer or None if empty.
     pub fn last(&self) -> Option<&str> {
-        let mut ret = None;
-        if !self.data.is_empty() {
-            if let Some(str) = self.range_graphemes_all().rev().next() {
-                ret = Some(str)
-            }
-        }
-        ret
+        self.range_graphemes_all().next_back()
     }
 }
 
@@ -742,7 +805,7 @@ mod tests {
         buf.insert(0, ['a', 'b', 'c', 'd', 'e', 'f', 'g'].iter());
         let mut buf2 = Buffer::new();
         buf2.insert(0, ['a', 'b', 'c'].iter());
-        assert_eq!(buf.starts_with(&buf2), true);
+        assert!(buf.starts_with(&buf2));
     }
 
     #[test]
@@ -751,7 +814,7 @@ mod tests {
         buf.insert(0, ['a', 'b', 'c'].iter());
         let mut buf2 = Buffer::new();
         buf2.insert(0, ['a', 'b', 'c'].iter());
-        assert_eq!(buf.starts_with(&buf2), false);
+        assert!(!buf.starts_with(&buf2));
     }
 
     #[test]
@@ -760,7 +823,7 @@ mod tests {
         buf.insert(0, ['a', 'b', 'c', 'd', 'e', 'f', 'g'].iter());
         let mut buf2 = Buffer::new();
         buf2.insert(0, ['x', 'y', 'z'].iter());
-        assert_eq!(buf.starts_with(&buf2), false);
+        assert!(!buf.starts_with(&buf2));
     }
 
     #[test]
@@ -769,10 +832,10 @@ mod tests {
         buf.insert(0, ['a', 'b', 'c', 'd', 'e', 'f', 'g'].iter());
         let mut buf2 = Buffer::new();
         buf2.insert(0, ['x', 'y', 'z'].iter());
-        assert_eq!(buf.eq(&buf2), false);
+        assert!(!buf.eq(&buf2));
         let mut buf3 = Buffer::new();
         buf3.insert(0, ['x', 'y', 'z'].iter());
-        assert_eq!(buf2.eq(&buf3), true);
+        assert!(buf2.eq(&buf3));
     }
 
     #[test]
@@ -781,15 +844,15 @@ mod tests {
         buf.insert(0, ['a', 'b', 'c', 'd', 'e', 'f', 'g'].iter());
         let mut buf2 = Buffer::new();
         buf2.insert(0, ['a', 'b', 'c'].iter());
-        assert_eq!(buf.contains(&buf2), true);
+        assert!(buf.contains(&buf2));
         let mut buf2 = Buffer::new();
         buf2.insert(0, ['c', 'd', 'e'].iter());
-        assert_eq!(buf.contains(&buf2), true);
+        assert!(buf.contains(&buf2));
         let mut buf2 = Buffer::new();
         buf2.insert(0, ['e', 'f', 'g'].iter());
-        assert_eq!(buf.contains(&buf2), true);
+        assert!(buf.contains(&buf2));
         let empty_buf = Buffer::default();
-        assert_eq!(buf.contains(&empty_buf), false);
+        assert!(!buf.contains(&empty_buf));
     }
 
     #[test]
@@ -798,10 +861,10 @@ mod tests {
         buf.insert(0, ['a', 'b', 'c', 'd', 'e', 'f', 'g'].iter());
         let mut buf2 = Buffer::new();
         buf2.insert(0, ['x', 'b', 'c'].iter());
-        assert_eq!(buf.contains(&buf2), false);
+        assert!(!buf.contains(&buf2));
         let mut buf2 = Buffer::new();
         buf2.insert(0, ['a', 'b', 'd'].iter());
-        assert_eq!(buf.contains(&buf2), false);
+        assert!(!buf.contains(&buf2));
     }
 
     #[test]
@@ -841,12 +904,16 @@ mod tests {
 
     #[test]
     fn test_first() {
+        // Since Unicode 15.1 this conjunct is a single grapheme cluster.
         let s = "\u{938}\u{94d}\u{924}\u{947} hello string";
         let buf = Buffer::from(s);
-        let first = buf.first();
-        assert!(first.is_some());
-        let s = "\u{938}\u{94d}";
-        assert_eq!(s, first.unwrap());
+        assert_eq!(Some("\u{938}\u{94d}\u{924}\u{947}"), buf.first());
+        let buf = Buffer::from("\u{924}\u{947}abc");
+        assert_eq!(Some("\u{924}\u{947}"), buf.first());
+        assert_eq!(Some("c"), buf.last());
+        let buf = Buffer::new();
+        assert_eq!(None, buf.first());
+        assert_eq!(None, buf.last());
     }
 
     #[test]
@@ -861,7 +928,9 @@ mod tests {
         let buf = Buffer::from(s);
         let v = buf.as_bytes();
         assert_eq!(
-            vec![224, 164, 184, 224, 165, 141, 224, 164, 164, 224, 165, 135, 97],
+            vec![
+                224, 164, 184, 224, 165, 141, 224, 164, 164, 224, 165, 135, 97
+            ],
             v
         );
     }
@@ -874,7 +943,7 @@ mod tests {
         let str: String = buf.range_graphemes(0, 14).into();
         assert_eq!(trim, str);
 
-        let str: &str = buf.range(0, 14).into();
+        let str: &str = buf.range(0, 14);
         assert_eq!(trim, str);
     }
 
@@ -885,7 +954,7 @@ mod tests {
         let str: String = buf.range_graphemes(0, 42).into();
         assert_eq!(orig, str);
 
-        let str: &str = buf.range(0, 42).into();
+        let str: &str = buf.range(0, 42);
         assert_eq!(orig, str);
     }
 
@@ -924,5 +993,103 @@ mod tests {
                 panic!("There should only be two elements in the buffer!");
             }
         }
+    }
+
+    #[test]
+    fn test_undo_redo_multibyte() {
+        // Undo used the byte length of the text as a grapheme count.
+        let mut buf = Buffer::from("abc");
+        buf.insert_str(0, "\u{e9}");
+        assert_eq!(buf.to_string(), "\u{e9}abc");
+        assert_eq!(buf.undo(), Some(0));
+        assert_eq!(buf.to_string(), "abc");
+        assert_eq!(buf.redo(), Some(0));
+        assert_eq!(buf.to_string(), "\u{e9}abc");
+
+        let mut buf = Buffer::from("x\u{1f469}\u{200d}\u{1f4bb}yz");
+        assert_eq!(buf.num_graphemes(), 4);
+        assert_eq!(buf.remove(1, 2), 1);
+        assert_eq!(buf.to_string(), "xyz");
+        assert_eq!(buf.undo(), Some(1));
+        assert_eq!(buf.to_string(), "x\u{1f469}\u{200d}\u{1f4bb}yz");
+        // Redo of a removal leaves the cursor at the removal.
+        assert_eq!(buf.redo(), Some(1));
+        assert_eq!(buf.to_string(), "xyz");
+    }
+
+    #[test]
+    fn test_remove_keep_register() {
+        let mut buf = Buffer::from("hello world");
+        buf.yank(0, 5);
+        assert_eq!(buf.remove_keep_register(5, 11), 6);
+        assert_eq!(buf.to_string(), "hello");
+        // The register still has the yank.
+        let n = buf.insert_register_around_idx(5, 1, false);
+        assert_eq!(n, 5);
+        assert_eq!(buf.to_string(), "hellohello");
+        buf.undo();
+        buf.undo();
+        assert_eq!(buf.to_string(), "hello world");
+        // remove() does set the register.
+        let mut buf = Buffer::from("abc");
+        buf.remove(0, 1);
+        buf.insert_register_around_idx(1, 2, false);
+        assert_eq!(buf.to_string(), "baac");
+    }
+
+    #[test]
+    fn test_out_of_range() {
+        let mut buf = Buffer::from("abc");
+        assert_eq!(buf.grapheme_before(0), None);
+        assert_eq!(buf.grapheme_before(1), Some("a"));
+        assert_eq!(buf.grapheme_after(3), None);
+        assert_eq!(buf.range(2, 10), "c");
+        assert_eq!(buf.range(5, 10), "");
+        assert_eq!(buf.range(2, 1), "");
+        assert_eq!(buf.range_graphemes_until(0).count(), 0);
+        assert_eq!(buf.remove(2, 10), 1);
+        assert_eq!(buf.remove(5, 10), 0);
+        assert_eq!(buf.to_string(), "ab");
+        // Removing nothing is a noop for undo.
+        assert_eq!(buf.undo(), Some(5));
+        assert_eq!(buf.undo(), Some(2));
+        assert_eq!(buf.to_string(), "abc");
+    }
+
+    #[test]
+    fn test_line_widths() {
+        let buf = Buffer::from("ab\n\u{1f980}\n");
+        assert_eq!(buf.line_widths().collect::<Vec<_>>(), vec![2, 2, 0]);
+        assert_eq!(buf.line_width_until(3).collect::<Vec<_>>(), vec![2, 0]);
+        assert_eq!(buf.num_lines(), 3);
+    }
+
+    #[test]
+    fn test_undo_redo_merging_graphemes() {
+        // A combining char merges with the previous grapheme.
+        let mut buf = Buffer::from("e");
+        assert_eq!(buf.insert_str(1, "\u{301}"), 0);
+        assert_eq!(buf.num_graphemes(), 1);
+        assert_eq!(buf.undo(), Some(1));
+        assert_eq!(buf.to_string(), "e");
+        assert_eq!(buf.redo(), Some(1));
+        assert_eq!(buf.to_string(), "e\u{301}");
+        // Two regional indicators make one flag.
+        let mut buf = Buffer::from("\u{1f1fa}");
+        buf.insert_str(1, "\u{1f1f8}");
+        assert_eq!(buf.num_graphemes(), 1);
+        buf.undo();
+        assert_eq!(buf.to_string(), "\u{1f1fa}");
+        // Removing a grapheme between two indicators merges them, undo puts
+        // the text back in the right place.
+        let mut buf = Buffer::from("ab\u{1f1fa}x\u{1f1f8}");
+        assert_eq!(buf.remove(3, 4), 2);
+        assert_eq!(buf.to_string(), "ab\u{1f1fa}\u{1f1f8}");
+        assert_eq!(buf.undo(), Some(3));
+        assert_eq!(buf.to_string(), "ab\u{1f1fa}x\u{1f1f8}");
+        assert_eq!(buf.redo(), Some(3));
+        assert_eq!(buf.to_string(), "ab\u{1f1fa}\u{1f1f8}");
+        assert_eq!(buf.undo(), Some(3));
+        assert_eq!(buf.to_string(), "ab\u{1f1fa}x\u{1f1f8}");
     }
 }

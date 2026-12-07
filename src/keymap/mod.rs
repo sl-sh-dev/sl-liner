@@ -3,11 +3,25 @@ use crate::{Completer, Editor, Event, EventKind};
 use sl_console::event::{Key, KeyCode, KeyMod};
 use std::io::{self, ErrorKind};
 
+/// A set of key bindings.
+///
+/// [`KeyMap::handle_key`] handles the bindings shared by all keymaps (Enter,
+/// Tab completion, Ctrl-C, Ctrl-D, history search with Ctrl-R/Ctrl-S,
+/// accepting autosuggestions) and passes other keys to
+/// [`KeyMap::handle_key_core`].
 pub trait KeyMap {
-    //: Default {
+    /// Handle a key that is not one of the shared bindings.
     fn handle_key_core<'a>(&mut self, key: Key, editor: &mut Editor<'a>) -> io::Result<()>;
 
+    /// Called before editing a new line.
     fn init<'a>(&mut self, _editor: &mut Editor<'a>) {}
+
+    /// Return true to have key go to [`KeyMap::handle_key_core`] instead of
+    /// the shared bindings (except for Ctrl-C and Ctrl-D, which always work).
+    /// For instance Vi uses Ctrl-R for redo in normal mode.
+    fn overrides_key(&self, _key: Key) -> bool {
+        false
+    }
 
     fn handle_key<'a>(
         &mut self,
@@ -27,14 +41,20 @@ pub trait KeyMap {
         }
 
         match (key.code, key.mods) {
+            // Errors finishing the display are ignored so the caller sees the
+            // interrupt/EOF.
             (KeyCode::Char('c'), Some(KeyMod::Ctrl)) => {
-                editor.handle_newline()?;
+                let _ = editor.finish_line();
                 return Err(io::Error::new(ErrorKind::Interrupted, "ctrl-c"));
             }
             // if the current buffer is empty, treat ctrl-d as eof
             (KeyCode::Char('d'), Some(KeyMod::Ctrl)) if is_empty => {
-                editor.handle_newline()?;
+                let _ = editor.finish_line();
                 return Err(io::Error::new(ErrorKind::UnexpectedEof, "ctrl-d"));
+            }
+            _ if self.overrides_key(key) => {
+                self.handle_key_core(key, editor)?;
+                editor.skip_completions_hint();
             }
             (KeyCode::Char('\t'), None) => editor.complete(handler)?,
             (KeyCode::Char('\n'), None) => {
@@ -124,7 +144,7 @@ mod tests {
             &mut ed,
             &mut EmptyCompleter,
         );
-        assert_eq!(res.is_err(), true);
+        assert!(res.is_err());
         assert_eq!(res.err().unwrap().kind(), ErrorKind::UnexpectedEof);
     }
 
@@ -152,7 +172,7 @@ mod tests {
             &mut ed,
             &mut EmptyCompleter,
         );
-        assert_eq!(res.is_ok(), true);
+        assert!(res.is_ok());
     }
 
     #[test]
@@ -178,7 +198,7 @@ mod tests {
             &mut ed,
             &mut EmptyCompleter,
         );
-        assert_eq!(res.is_err(), true);
+        assert!(res.is_err());
         assert_eq!(res.err().unwrap().kind(), ErrorKind::Interrupted);
     }
 }

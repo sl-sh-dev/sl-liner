@@ -1,12 +1,12 @@
 use std::io;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 use std::{cmp, mem};
 
 use sl_console::event::{Key, KeyCode, KeyMod};
 
-use crate::buffer::Buffer;
 use crate::Editor;
 use crate::KeyMap;
+use crate::buffer::Buffer;
 
 pub trait ViKeywordRule {
     /// All alphanumeric characters and _ are considered valid for keywords in vi by default.
@@ -420,7 +420,8 @@ pub struct Vi {
     movement_reset: bool,
     last_char_movement: Option<(char, CharMovement)>,
     esc_sequence: Option<(char, char, u32)>,
-    last_insert_ms: u128,
+    // When the first key of the esc sequence was typed (if it was the last key).
+    esc_sequence_start: Option<Instant>,
     keyword_rule: Box<dyn ViKeywordRule>,
     normal_prompt_prefix: Option<String>,
     normal_prompt_suffix: Option<String>,
@@ -443,7 +444,7 @@ impl Default for Vi {
             movement_reset: false,
             last_char_movement: None,
             esc_sequence: None,
-            last_insert_ms: 0,
+            esc_sequence_start: None,
             keyword_rule: Box::new(DefaultViKeywordRule::new()),
             normal_prompt_prefix: None,
             normal_prompt_suffix: None,
@@ -474,6 +475,10 @@ impl Vi {
         self.insert_prompt_suffix = suffix;
     }
 
+    /// Set a two key sequence that works like Esc in insert mode (for instance
+    /// 'j', 'k') if key2 is typed within timeout_ms of key1.  The sequence is
+    /// ignored in pasted text (if more input is already waiting when key1 is
+    /// read).
     pub fn set_esc_sequence(&mut self, key1: char, key2: char, timeout_ms: u32) {
         self.esc_sequence = Some((key1, key2, timeout_ms));
     }
@@ -711,11 +716,7 @@ impl Vi {
                 self.pop_mode(ed)
             }
             (KeyCode::Char(c), None) => {
-                let in_ms = if let Ok(duration) = SystemTime::now().duration_since(UNIX_EPOCH) {
-                    duration.as_millis()
-                } else {
-                    0
-                };
+                let now = Instant::now();
                 if self.movement_reset {
                     ed.current_buffer_mut().end_undo_group();
                     ed.current_buffer_mut().start_undo_group();
@@ -724,29 +725,34 @@ impl Vi {
                     // vim behaves as if this was 'i'
                     self.last_insert = Some(Key::new(KeyCode::Char('i')));
                 }
+                let esc_sequence_start = self.esc_sequence_start.take();
                 let mut esc = false;
-                if let Some((s1, s2, ms)) = self.esc_sequence {
-                    if let Some(Key {
-                        code: KeyCode::Char(last_c),
-                        mods: None,
-                    }) = self.last_command.last()
-                    {
-                        if *last_c == s1
-                            && c == s2
-                            && (in_ms > 0)
-                            && (in_ms - self.last_insert_ms) < ms as u128
-                        {
-                            esc = true;
-                        }
-                    }
+                if let (Some((s1, s2, ms)), Some(start)) = (self.esc_sequence, esc_sequence_start)
+                    && c == s2
+                    && self.last_command.last() == Some(&Key::new(KeyCode::Char(s1)))
+                    && now.duration_since(start) < Duration::from_millis(ms as u64)
+                    // The first key must be right before the cursor, keys handled
+                    // outside of the keymap (accepting an autosuggestion, Tab
+                    // completion...) do not reset the sequence.
+                    && ed.current_buffer().grapheme_before(ed.cursor()) == Some(s1.to_string().as_str())
+                {
+                    esc = true;
                 }
-                self.last_insert_ms = in_ms;
                 if esc {
-                    ed.move_cursor_left(1)?;
-                    let pos = ed.cursor() + self.move_count_right(ed);
-                    ed.delete_until_silent(pos)?;
+                    // Remove the first key of the sequence from the buffer
+                    // (but not the paste register) and the repeatable insert.
+                    self.last_command.pop();
+                    let pos = ed.cursor().saturating_sub(1);
+                    ed.delete_until_keep_register(pos)?;
                     self.handle_key_insert(Key::new(KeyCode::Esc), ed)
                 } else {
+                    // Start of the esc sequence, unless this is pasted text.
+                    if let Some((s1, _, _)) = self.esc_sequence
+                        && c == s1
+                        && !ed.is_input_pending()
+                    {
+                        self.esc_sequence_start = Some(now);
+                    }
                     self.last_command.push(key);
                     ed.insert_after_cursor(c)
                 }
@@ -1098,7 +1104,7 @@ impl Vi {
             self.current_insert,
         ) {
             // check if this is a movement key
-            (key, Some(text_object), _) if key.mods == None => {
+            (key, Some(text_object), _) if key.mods.is_none() => {
                 self.current_command.push(key);
                 self.current_insert = None;
                 self.set_mode(Mode::TextObject(text_object), ed)?;
@@ -1106,7 +1112,7 @@ impl Vi {
             }
             (key, _, _)
                 if is_movement_key(key)
-                    | (key.code == KeyCode::Char('0') && key.mods == None && self.count == 0) =>
+                    | (key.code == KeyCode::Char('0') && key.mods.is_none() && self.count == 0) =>
             {
                 self.set_count();
 
@@ -1563,7 +1569,7 @@ impl Vi {
                         str if move_mode == ViMoveMode::Keyword
                             && !self.keyword_rule.is_vi_keyword(str) =>
                         {
-                            break
+                            break;
                         }
                         _ => {}
                     },
@@ -1578,7 +1584,7 @@ impl Vi {
                         str if move_mode == ViMoveMode::Keyword
                             && self.keyword_rule.is_vi_keyword(str) =>
                         {
-                            break
+                            break;
                         }
                         _ => {}
                     },
@@ -1679,6 +1685,11 @@ impl Vi {
 }
 
 impl KeyMap for Vi {
+    fn overrides_key(&self, key: Key) -> bool {
+        // Ctrl-R is redo in normal mode (history search in insert mode).
+        key == Key::new_mod(KeyCode::Char('r'), KeyMod::Ctrl) && self.mode() == Mode::Normal
+    }
+
     fn handle_key_core<'a>(&mut self, key: Key, ed: &mut Editor<'a>) -> io::Result<()> {
         match self.mode() {
             Mode::Normal => self.handle_key_normal(key, ed),
@@ -1705,6 +1716,7 @@ impl KeyMap for Vi {
         self.last_count = 0;
         self.movement_reset = false;
         self.last_char_movement = None;
+        self.esc_sequence_start = None;
         // since we start in insert mode, we need to start an undo group
         ed.current_buffer_mut().start_undo_group();
         let _ = self.set_editor_mode(ed);
@@ -6748,7 +6760,8 @@ mod tests {
         .unwrap();
         ed.insert_str_after_cursor("abc\u{938}\u{94d}\u{924}\u{947}abc")
             .unwrap();
-        assert_eq!(super::find_char(ed.current_buffer(), 0, 'a', 2), Some(5));
+        // The conjunct is a single grapheme (since Unicode 15.1).
+        assert_eq!(super::find_char(ed.current_buffer(), 0, 'a', 2), Some(4));
     }
 
     #[test]
@@ -6855,9 +6868,14 @@ mod tests {
         .unwrap();
         ed.insert_str_after_cursor("abc\u{938}\u{94d}\u{924}\u{947}abc")
             .unwrap();
+        // The conjunct is a single grapheme (since Unicode 15.1).
+        assert_eq!(
+            super::find_char_rev(ed.current_buffer(), 4, 'a', 1),
+            Some(0)
+        );
         assert_eq!(
             super::find_char_rev(ed.current_buffer(), 5, 'a', 1),
-            Some(0)
+            Some(4)
         );
     }
 
@@ -6975,9 +6993,15 @@ mod tests {
             ]
             .iter(),
         );
-        // Ctrl-r taken by incremental search so do this manually.
-        map.handle_redo(&mut ed).unwrap();
-        map.handle_redo(&mut ed).unwrap();
+        simulate_keys(
+            &mut map,
+            &mut ed,
+            [
+                Key::new_mod(KeyCode::Char('r'), KeyMod::Ctrl),
+                Key::new_mod(KeyCode::Char('r'), KeyMod::Ctrl),
+            ]
+            .iter(),
+        );
         assert_eq!(ed.cursor(), 4);
         assert_eq!(String::from(ed), "abcde");
     }
@@ -7748,7 +7772,7 @@ mod tests {
             &mut ed,
             &mut EmptyCompleter,
         );
-        assert_eq!(res.is_ok(), true);
+        assert!(res.is_ok());
         assert_eq!(ed.current_buffer().to_string(), "not empt".to_string());
     }
 
@@ -8341,5 +8365,191 @@ mod tests {
         );
         assert_eq!(ed.cursor(), 1);
         assert_eq!(String::from(ed), "()");
+    }
+
+    /// Run f with a new editor and Vi keymap (with a jk esc sequence).
+    fn with_vi_esc_seq(f: impl FnOnce(&mut Vi, &mut Editor)) {
+        let mut history = History::new();
+        let mut out = Vec::new();
+        let mut buf = String::with_capacity(512);
+        let rules = DefaultEditorRules::default();
+        let mut ed = Editor::new(
+            &mut out,
+            Prompt::from("prompt"),
+            None,
+            &mut history,
+            &mut buf,
+            &rules,
+        )
+        .unwrap();
+        let mut map = Vi::new();
+        map.init(&mut ed);
+        map.set_esc_sequence('j', 'k', 1000u32);
+        f(&mut map, &mut ed);
+    }
+
+    fn chars(s: &str) -> Vec<KeyCode> {
+        s.chars().map(KeyCode::Char).collect()
+    }
+
+    #[test]
+    fn vi_esc_sequence_typed() {
+        with_vi_esc_seq(|map, ed| {
+            simulate_key_codes(map, ed, chars("abcjk").iter());
+            assert_eq!(map.mode(), Mode::Normal);
+            assert_eq!(ed.current_buffer().to_string(), "abc");
+            // Normal mode now, x deletes the c.
+            simulate_key_codes(map, ed, chars("x").iter());
+            assert_eq!(ed.current_buffer().to_string(), "ab");
+        });
+    }
+
+    #[test]
+    fn vi_esc_sequence_pasted() {
+        // Issue #16, a jk in pasted text does not leave insert mode.
+        with_vi_esc_seq(|map, ed| {
+            ed.set_input_pending(true);
+            simulate_key_codes(map, ed, chars("abjkcd").iter());
+            ed.set_input_pending(false);
+            assert_eq!(map.mode(), Mode::Insert);
+            assert_eq!(ed.current_buffer().to_string(), "abjkcd");
+        });
+        // The paste ends with jk (the k is the last key, nothing is pending
+        // when it is read but the j was pasted).
+        with_vi_esc_seq(|map, ed| {
+            ed.set_input_pending(true);
+            simulate_key_codes(map, ed, chars("abj").iter());
+            ed.set_input_pending(false);
+            simulate_key_codes(map, ed, chars("k").iter());
+            assert_eq!(map.mode(), Mode::Insert);
+            assert_eq!(ed.current_buffer().to_string(), "abjk");
+        });
+    }
+
+    #[test]
+    fn vi_esc_sequence_interrupted() {
+        with_vi_esc_seq(|map, ed| {
+            // Another key between j and k.
+            simulate_key_codes(map, ed, chars("ajxk").iter());
+            assert_eq!(map.mode(), Mode::Insert);
+            assert_eq!(ed.current_buffer().to_string(), "ajxk");
+            // Backspace between j and k.
+            simulate_key_codes(map, ed, [KeyCode::Char('j'), KeyCode::Backspace].iter());
+            simulate_key_codes(map, ed, chars("k").iter());
+            assert_eq!(map.mode(), Mode::Insert);
+            assert_eq!(ed.current_buffer().to_string(), "ajxkk");
+        });
+    }
+
+    #[test]
+    fn vi_esc_sequence_timeout() {
+        let mut history = History::new();
+        let mut out = Vec::new();
+        let mut buf = String::with_capacity(512);
+        let rules = DefaultEditorRules::default();
+        let mut ed = Editor::new(
+            &mut out,
+            Prompt::from("prompt"),
+            None,
+            &mut history,
+            &mut buf,
+            &rules,
+        )
+        .unwrap();
+        let mut map = Vi::new();
+        map.init(&mut ed);
+        map.set_esc_sequence('j', 'k', 1u32);
+        simulate_key_codes(&mut map, &mut ed, chars("j").iter());
+        std::thread::sleep(Duration::from_millis(20));
+        simulate_key_codes(&mut map, &mut ed, chars("k").iter());
+        assert_eq!(map.mode(), Mode::Insert);
+        assert_eq!(ed.current_buffer().to_string(), "jk");
+    }
+
+    #[test]
+    fn vi_esc_sequence_with_count() {
+        // The esc sequence with a count deleted count chars and repeated the j.
+        with_vi_esc_seq(|map, ed| {
+            simulate_key_codes(map, ed, [KeyCode::Esc].iter());
+            simulate_key_codes(map, ed, chars("3iabjk").iter());
+            assert_eq!(map.mode(), Mode::Normal);
+            assert_eq!(ed.current_buffer().to_string(), "ababab");
+        });
+        with_vi_esc_seq(|map, ed| {
+            simulate_key_codes(map, ed, chars("xyz").iter());
+            simulate_key_codes(map, ed, [KeyCode::Esc].iter());
+            simulate_key_codes(map, ed, chars("03ijk").iter());
+            assert_eq!(ed.current_buffer().to_string(), "xyz");
+        });
+    }
+
+    #[test]
+    fn vi_esc_sequence_undo() {
+        // The removed j was not recorded so undo removed the wrong char.
+        with_vi_esc_seq(|map, ed| {
+            simulate_key_codes(map, ed, chars("abcd").iter());
+            simulate_key_codes(map, ed, [KeyCode::Esc].iter());
+            // Insert "xy" between b and c.
+            simulate_key_codes(map, ed, chars("0lixyjk").iter());
+            assert_eq!(ed.current_buffer().to_string(), "axybcd");
+            simulate_key_codes(map, ed, chars("u").iter());
+            assert_eq!(ed.current_buffer().to_string(), "abcd");
+            simulate_keys(
+                map,
+                ed,
+                [Key::new_mod(KeyCode::Char('r'), KeyMod::Ctrl)].iter(),
+            );
+            assert_eq!(ed.current_buffer().to_string(), "axybcd");
+        });
+    }
+
+    #[test]
+    fn vi_esc_sequence_keeps_register_and_repeat() {
+        with_vi_esc_seq(|map, ed| {
+            simulate_key_codes(map, ed, chars("word").iter());
+            simulate_key_codes(map, ed, [KeyCode::Esc].iter());
+            // Yank the line, then insert with the esc sequence.
+            simulate_key_codes(map, ed, chars("yyA!jk").iter());
+            assert_eq!(ed.current_buffer().to_string(), "word!");
+            // Paste is the yanked line, not the j.
+            simulate_key_codes(map, ed, chars("p").iter());
+            assert_eq!(ed.current_buffer().to_string(), "word!word");
+            // Repeat the last insert (A!), the j is not part of it.
+            simulate_key_codes(map, ed, chars("$.").iter());
+            assert_eq!(ed.current_buffer().to_string(), "word!word!");
+        });
+    }
+
+    #[test]
+    fn vi_esc_sequence_after_autosuggestion() {
+        // Accepting an autosuggestion (handled outside of the keymap) between
+        // j and k used to delete the last char of the suggestion.
+        let mut history = History::new();
+        history.push("abjXYZ").unwrap();
+        let mut out = Vec::new();
+        let mut buf = String::with_capacity(512);
+        let rules = DefaultEditorRules::default();
+        let mut ed = Editor::new(
+            &mut out,
+            Prompt::from("prompt"),
+            None,
+            &mut history,
+            &mut buf,
+            &rules,
+        )
+        .unwrap();
+        let mut map = Vi::new();
+        map.init(&mut ed);
+        map.set_esc_sequence('j', 'k', 1000u32);
+        simulate_key_codes(&mut map, &mut ed, chars("abj").iter());
+        simulate_keys(
+            &mut map,
+            &mut ed,
+            [Key::new_mod(KeyCode::Char('f'), KeyMod::Ctrl)].iter(),
+        );
+        assert_eq!(ed.current_buffer().to_string(), "abjXYZ");
+        simulate_key_codes(&mut map, &mut ed, chars("k").iter());
+        assert_eq!(map.mode(), Mode::Insert);
+        assert_eq!(ed.current_buffer().to_string(), "abjXYZk");
     }
 }

@@ -1,13 +1,26 @@
+//! Command history, optionally shared through a history file.
+//!
+//! # History file format
+//!
+//! One entry per line.  An entry can be preceded by header lines:
+//! - `#<ctx>c1:c2:...` the contexts of the entry (see
+//!   [`History::set_search_context`]).
+//! - `#<ml>N` the entry is the next N lines (joined with newlines).  Used for
+//!   entries that contain newlines or carriage returns or start with `#`.
+//!
+//! Other lines starting with `#` are comments and ignored.
+
 use std::{
     collections::{HashMap, VecDeque},
     fs::File,
-    io::{self, Write},
-    io::{BufRead, BufReader, BufWriter},
+    io::{self, BufRead, BufReader, BufWriter, Write},
     ops::Index,
     path::Path,
 };
 
 const DEFAULT_MAX_SIZE: usize = 1000;
+const CONTEXT_HEADER: &str = "#<ctx>";
+const MULTILINE_HEADER: &str = "#<ml>";
 
 #[derive(Clone, Debug)]
 struct HistoryItem {
@@ -108,10 +121,7 @@ impl History {
                     self.file_size = l;
                 })
         } else {
-            Err(io::Error::new(
-                io::ErrorKind::Other,
-                "History filename not set!",
-            ))
+            Err(io::Error::other("History filename not set!"))
         }
     }
 
@@ -133,7 +143,7 @@ impl History {
             File::open(path)?
         } else {
             let status = format!("File not found {:?}", path);
-            return Err(io::Error::new(io::ErrorKind::Other, status));
+            return Err(io::Error::other(status));
         };
         let new_length = file.metadata()?.len();
         if new_length == 0 && length == 0 && !append {
@@ -167,7 +177,7 @@ impl History {
                 }
             }
             self.buffers.retain(|buf| {
-                if let Some(mut dup) = dups.get_mut(&buf.buffer) {
+                if let Some(dup) = dups.get_mut(&buf.buffer) {
                     if dup.0 > 1 {
                         dup.0 -= 1;
                         false
@@ -188,7 +198,7 @@ impl History {
         mut buf: HistoryItem,
         dups: &mut HashMap<String, (usize, Option<Vec<String>>)>,
     ) {
-        let mut dup = dups.entry(buf.buffer.clone()).or_insert((0, None));
+        let dup = dups.entry(buf.buffer.clone()).or_insert((0, None));
         dup.0 += 1;
         buf.merge_context(&dup.1, self.max_contexts);
         dup.1 = buf.context.clone();
@@ -205,34 +215,60 @@ impl History {
             File::open(path)?
         } else {
             let status = format!("File not found {:?}", path);
-            return Err(io::Error::new(io::ErrorKind::Other, status));
+            return Err(io::Error::other(status));
         };
-        let reader = BufReader::new(file);
+        let mut lines = BufReader::new(file).split(b'\n');
+        // Lines are read as bytes so an invalid UTF-8 line does not stop the
+        // load.
+        let mut next_line = move || -> Option<String> {
+            match lines.next() {
+                Some(Ok(line)) => Some(String::from_utf8_lossy(&line).into_owned()),
+                _ => None,
+            }
+        };
         let mut context: Option<Vec<String>> = None;
-        for line in reader.lines() {
-            match line {
-                Ok(line) => {
-                    if line.starts_with("#<ctx>") && line.len() > 6 {
-                        let mut cvec = Vec::new();
-                        for c in line[6..].split(':') {
-                            cvec.push(c.to_string());
-                        }
-                        if cvec.len() > self.max_contexts {
-                            cvec.clear();
-                            cvec.push("*".to_string());
-                        }
-                        context = if !cvec.is_empty() { Some(cvec) } else { None }
-                    } else if !line.starts_with('#') {
-                        let buf = HistoryItem {
-                            context,
-                            buffer: line,
-                        };
-                        self.add_buffer(buf, dups);
-                        context = None;
+        while let Some(mut line) = next_line() {
+            if let Some(ctx) = line.strip_prefix(CONTEXT_HEADER) {
+                if !ctx.is_empty() {
+                    let mut cvec: Vec<String> = ctx.split(':').map(|c| c.to_string()).collect();
+                    if cvec.len() > self.max_contexts {
+                        cvec.clear();
+                        cvec.push("*".to_string());
+                    }
+                    context = Some(cvec);
+                }
+                continue;
+            }
+            let buffer = if let Some(num) = line.strip_prefix(MULTILINE_HEADER) {
+                // The entry is the next num lines (verbatim).
+                let num: usize = num.trim().parse().unwrap_or(0);
+                let mut entry_lines = Vec::with_capacity(num);
+                for _ in 0..num {
+                    match next_line() {
+                        Some(l) => entry_lines.push(l),
+                        None => break,
                     }
                 }
-                Err(_) => break,
-            }
+                if entry_lines.is_empty() {
+                    context = None;
+                    continue;
+                }
+                entry_lines.join("\n")
+            } else if line.starts_with('#') {
+                // Comment.
+                continue;
+            } else {
+                // Handle a file with Windows line endings.
+                if line.ends_with('\r') {
+                    line.pop();
+                }
+                line
+            };
+            let buf = HistoryItem {
+                context: context.take(),
+                buffer,
+            };
+            self.add_buffer(buf, dups);
         }
         Ok(())
     }
@@ -243,9 +279,8 @@ impl History {
         self.file_name = path.to_str().map(|s| s.to_owned());
         self.file_size = 0;
         if path.exists() {
-            self.load_history_file(path, false).map(|l| {
+            self.load_history_file(path, false).inspect(|&l| {
                 self.file_size = l;
-                l
             })
         } else {
             File::create(path)?;
@@ -303,10 +338,10 @@ impl History {
         }
         self.local_share += 1;
         let mut same_last_context = true;
-        if let Some(context) = &self.search_context {
-            if let Some(Some(last_context)) = self.buffers.back().map(|b| &b.context) {
-                same_last_context = last_context.contains(context);
-            }
+        if let Some(context) = &self.search_context
+            && let Some(Some(last_context)) = self.buffers.back().map(|b| &b.context)
+        {
+            same_last_context = last_context.contains(context);
         }
         if self.buffers.back().map(|b| b.buffer.to_string()) == Some(new_item.to_string())
             && same_last_context
@@ -337,12 +372,16 @@ impl History {
             None
         };
 
-        if let Some(file_name) = &self.file_name {
-            if let Ok(inner_file) = std::fs::OpenOptions::new().append(true).open(&file_name) {
-                // Leave file size alone, if it is not right trigger a reload later.
-                let mut file = BufWriter::new(inner_file);
-                // Save the filesize after each append so we do not reload when we do not need to.
-                self.file_size += History::write_item(&mut file, &context, &item_str) as u64;
+        if let Some(file_name) = &self.file_name
+            && let Ok(mut file) = std::fs::OpenOptions::new().append(true).open(file_name)
+        {
+            // Write the item with one write so it is not interleaved with
+            // other processes sharing the file.
+            let item = History::format_item(&context, &item_str);
+            // Save the filesize after each append so we do not reload when we do not need to.
+            // If the write fails leave file size alone, that will trigger a reload later.
+            if file.write_all(item.as_bytes()).is_ok() {
+                self.file_size += item.len() as u64;
             }
         }
         self.buffers.push_back(HistoryItem {
@@ -375,7 +414,7 @@ impl History {
     fn remove_duplicates(&mut self, input: &str) -> Option<Vec<String>> {
         let mut ret = None;
         self.buffers.retain(|buffer| {
-            let command = &buffer.buffer; // XXX.lines().concat();
+            let command = &buffer.buffer;
             if command == input {
                 ret = buffer.context.clone();
             }
@@ -390,22 +429,20 @@ impl History {
     {
         let mut candidate = None;
         for v in vals {
-            if let Some(tested) = self.buffers.get(v) {
-                if tested.buffer.starts_with(search_term) {
-                    if candidate.is_none() {
-                        candidate = Some(v);
+            if let Some(tested) = self.buffers.get(v)
+                && tested.buffer.starts_with(search_term)
+            {
+                if candidate.is_none() {
+                    candidate = Some(v);
+                }
+                if let Some(search_context) = &self.search_context {
+                    if let Some(context) = &tested.context
+                        && (context.contains(&"*".to_string()) || context.contains(search_context))
+                    {
+                        return Some(v);
                     }
-                    if let Some(search_context) = &self.search_context {
-                        if let Some(context) = &tested.context {
-                            if context.contains(&"*".to_string())
-                                || context.contains(search_context)
-                            {
-                                return Some(v);
-                            }
-                        }
-                    } else if candidate.is_some() {
-                        return candidate;
-                    }
+                } else if candidate.is_some() {
+                    return candidate;
                 }
             }
         }
@@ -481,51 +518,66 @@ impl History {
         }
     }
 
-    fn write_item(file: &mut dyn Write, context: &Option<Vec<String>>, item: &str) -> usize {
-        let mut ret = 0;
+    /// Format a history item (and its context) for the history file.
+    fn format_item(context: &Option<Vec<String>>, item: &str) -> String {
+        let mut res = String::with_capacity(item.len() + 1);
         if let Some(context) = context {
-            let _ = file.write_all(b"#<ctx>");
-            ret += 6;
-            let mut first = true;
-            for ctx in context {
-                if !first {
-                    let _ = file.write_all(b":");
-                    ret += 1;
-                }
-                let _ = file.write_all(ctx.as_bytes());
-                ret += ctx.as_bytes().len();
-                first = false;
-            }
-            let _ = file.write_all(b"\n");
-            ret += 1;
+            res.push_str(CONTEXT_HEADER);
+            res.push_str(&context.join(":"));
+            res.push('\n');
         }
-        let _ = file.write_all(item.as_bytes());
-        let _ = file.write_all(b"\n");
-        ret += item.as_bytes().len() + 1;
-        ret
+        // Items that would not survive being read back as a single line get a
+        // header with their number of lines.
+        if item.contains(['\n', '\r']) || item.starts_with('#') {
+            res.push_str(MULTILINE_HEADER);
+            res.push_str(&item.split('\n').count().to_string());
+            res.push('\n');
+        }
+        res.push_str(item);
+        res.push('\n');
+        res
     }
 
-    fn write_buffers<P: AsRef<Path>>(buffers: &VecDeque<HistoryItem>, path: P) -> io::Result<()> {
+    /// Write buffers to path, returns the number of bytes written.
+    fn write_buffers<'b, P: AsRef<Path>>(
+        buffers: impl Iterator<Item = &'b HistoryItem>,
+        path: P,
+    ) -> io::Result<u64> {
         let mut file = BufWriter::new(File::create(&path)?);
+        let mut size = 0;
 
         // Write the commands to the history file.
-        for command in buffers.iter().cloned() {
-            let _ = History::write_item(&mut file, &command.context, &command.buffer);
+        for command in buffers {
+            let item = History::format_item(&command.context, &command.buffer);
+            file.write_all(item.as_bytes())?;
+            size += item.len() as u64;
+        }
+        file.flush()?;
+        Ok(size)
+    }
+
+    /// Write the history (not including throwaway items) to path.
+    pub fn commit_to_file_path<P: AsRef<Path>>(&mut self, path: P) -> io::Result<()> {
+        self.truncate();
+        let keep = self.buffers.len().saturating_sub(self.throwaways);
+        let size = History::write_buffers(self.buffers.iter().take(keep), &path)?;
+        if self
+            .file_name
+            .as_deref()
+            .is_some_and(|f| Path::new(f) == path.as_ref())
+        {
+            // The file now matches memory, no need to reload it.
+            self.file_size = size;
         }
         Ok(())
     }
 
-    pub fn commit_to_file_path<P: AsRef<Path>>(&mut self, path: P) -> io::Result<()> {
-        self.truncate();
-        History::write_buffers(&self.buffers, path)
-    }
-
+    /// Write the history (not including throwaway items) to the history file.
     pub fn commit_to_file(&mut self) -> io::Result<()> {
         if let Some(file_name) = self.file_name.clone() {
             self.commit_to_file_path(file_name)
         } else {
-            Err(io::Error::new(
-                io::ErrorKind::Other,
+            Err(io::Error::other(
                 "History filename not set, can not commit!",
             ))
         }

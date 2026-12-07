@@ -1,55 +1,36 @@
 use std::{borrow::Cow, io};
-use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthStr;
 
+/// Display width of the last line of a prompt (escape sequences do not count).
 pub fn last_prompt_line_width<S: AsRef<str>>(s: S) -> usize {
-    let last_prompt_line_width = handle_prompt(s.as_ref());
-    remove_codes(last_prompt_line_width).graphemes(true).count()
+    let last_prompt_line = handle_prompt(s.as_ref());
+    remove_codes(last_prompt_line).width()
 }
 
 pub fn find_longest_common_prefix<T: Clone + Eq>(among: &[Vec<T>]) -> Option<Vec<T>> {
-    if among.is_empty() {
-        return None;
-    } else if among.len() == 1 {
-        return Some(among[0].clone());
+    let (first, rest) = among.split_first()?;
+    let mut len = first.len();
+    for s in rest {
+        len = len.min(first.iter().zip(s).take_while(|(a, b)| a == b).count());
     }
-
-    for s in among {
-        if s.is_empty() {
-            return None;
-        }
+    if len == 0 {
+        None
+    } else {
+        Some(first[..len].to_vec())
     }
-
-    if let Some(shortest_word) = among.iter().min_by_key(|x| x.len()).or(None) {
-        let mut end = shortest_word.len();
-        while end > 0 {
-            let prefix = &shortest_word[..end];
-
-            let mut failed = false;
-            for s in among {
-                if !s.starts_with(prefix) {
-                    failed = true;
-                    break;
-                }
-            }
-
-            if !failed {
-                return Some(prefix.into());
-            }
-
-            end -= 1;
-        }
-    }
-    None
 }
 
-pub enum AnsiState {
+enum AnsiState {
     Norm,
     Esc,
     Csi,
     Osc,
+    OscEsc,
 }
 
-pub fn remove_codes(input: &str) -> Cow<str> {
+/// Remove ANSI escape sequences (CSI and OSC as well as two byte escapes) from
+/// input.
+pub fn remove_codes(input: &str) -> Cow<'_, str> {
     if input.contains('\x1B') {
         let mut clean = String::new();
 
@@ -65,9 +46,15 @@ pub fn remove_codes(input: &str) -> Cow<str> {
                     ']' => s = AnsiState::Osc,
                     _ => s = AnsiState::Norm,
                 },
-                AnsiState::Csi if c.is_ascii_alphabetic() => s = AnsiState::Norm,
+                // A CSI sequence ends with a byte in 0x40..=0x7E.
+                AnsiState::Csi if ('\x40'..='\x7E').contains(&c) => s = AnsiState::Norm,
+                AnsiState::Csi => {}
+                // An OSC sequence ends with BEL or ST (ESC \).
                 AnsiState::Osc if c == '\x07' => s = AnsiState::Norm,
-                _ => (),
+                AnsiState::Osc if c == '\x1B' => s = AnsiState::OscEsc,
+                AnsiState::Osc => {}
+                AnsiState::OscEsc if c == '\\' => s = AnsiState::Norm,
+                AnsiState::OscEsc => s = AnsiState::Osc,
             }
         }
 
@@ -87,14 +74,61 @@ pub fn handle_prompt(full_prompt: &str) -> &str {
     }
 }
 
-pub fn terminal_width() -> io::Result<usize> {
+/// Terminal (columns, rows), 80x24 if it reports 0 (and always in unit tests).
+pub fn terminal_size() -> io::Result<(usize, usize)> {
     if cfg!(test) {
-        Ok(80_usize)
+        Ok((80, 24))
     } else {
-        let (mut size_col, _) = ::sl_console::terminal_size()?;
-        if size_col == 0 {
-            size_col = 80;
-        }
-        Ok(size_col as usize)
+        let (cols, rows) = sl_console::terminal_size()?;
+        let cols = if cols == 0 { 80 } else { cols as usize };
+        let rows = if rows == 0 { 24 } else { rows as usize };
+        Ok((cols, rows))
+    }
+}
+
+pub fn terminal_width() -> io::Result<usize> {
+    terminal_size().map(|(cols, _)| cols)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_remove_codes() {
+        assert_eq!("plain", remove_codes("plain"));
+        assert_eq!("red", remove_codes("\x1B[31mred\x1B[0m"));
+        // CSI sequences can end with non alphabetic bytes.
+        assert_eq!("ab", remove_codes("a\x1B[2~b"));
+        assert_eq!("ab", remove_codes("a\x1B[1@b"));
+        // OSC terminated with BEL or ST.
+        assert_eq!("title", remove_codes("\x1B]0;window\x07title"));
+        assert_eq!("title", remove_codes("\x1B]0;window\x1B\\title"));
+        // Two byte escape.
+        assert_eq!("ab", remove_codes("a\x1B=b"));
+    }
+
+    #[test]
+    fn test_last_prompt_line_width() {
+        assert_eq!(2, last_prompt_line_width("$ "));
+        assert_eq!(2, last_prompt_line_width("first line\n$ "));
+        assert_eq!(2, last_prompt_line_width("\x1B[32m$\x1B[0m "));
+        // Wide chars take two columns.
+        assert_eq!(3, last_prompt_line_width("\u{1f980} "));
+        assert_eq!(2, last_prompt_line_width("\u{3bb} "));
+        assert_eq!(0, last_prompt_line_width(""));
+    }
+
+    #[test]
+    fn test_longest_common_prefix() {
+        let v = |s: &str| s.chars().collect::<Vec<char>>();
+        assert_eq!(None, find_longest_common_prefix::<char>(&[]));
+        assert_eq!(Some(v("abc")), find_longest_common_prefix(&[v("abc")]));
+        assert_eq!(
+            Some(v("ab")),
+            find_longest_common_prefix(&[v("abc"), v("abd"), v("ab")])
+        );
+        assert_eq!(None, find_longest_common_prefix(&[v("abc"), v("xbc")]));
+        assert_eq!(None, find_longest_common_prefix(&[v("abc"), v("")]));
     }
 }

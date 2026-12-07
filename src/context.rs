@@ -107,6 +107,9 @@ impl Context {
             match c {
                 Some(Ok(sl_console::event::Event::Key(key))) => {
                     do_color = true;
+                    // More input already waiting means pasted text (or type
+                    // ahead), keymaps use this to not treat it as commands.
+                    ed.set_input_pending(conin.poll(Some(time::Duration::ZERO)));
                     if self.keymap.handle_key(key, &mut ed, &mut *self.handler)? {
                         break;
                     }
@@ -123,7 +126,12 @@ impl Context {
                 Some(Err(err)) => {
                     return Err(err);
                 }
-                None => {}
+                // The console has no more input (EOF).
+                None => {
+                    // Probably can not write either, report the EOF.
+                    let _ = ed.finish_line();
+                    return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "end of input"));
+                }
             }
         }
         Ok(ed.into())

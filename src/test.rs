@@ -1,11 +1,29 @@
 use std::env;
 use std::fs;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader};
 
 use crate::cursor::CursorPosition;
 use crate::editor_rules;
 
 use super::*;
+
+/// A unique temp file name for a test, removed on drop.
+struct TempFile(std::path::PathBuf);
+
+impl TempFile {
+    fn new(name: &str) -> Self {
+        let mut tmp_file = env::temp_dir();
+        tmp_file.push(format!("sl_liner_{}_{}.txt", name, std::process::id()));
+        let _ = fs::remove_file(&tmp_file);
+        TempFile(tmp_file)
+    }
+}
+
+impl Drop for TempFile {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
 
 fn assert_cursor_pos(s: &str, cursor: usize, expected_pos: CursorPosition) {
     let buf = Buffer::from(s.to_owned());
@@ -95,29 +113,27 @@ fn test_in_memory_history_truncating() {
 
 #[test]
 fn test_in_file_history_truncating() {
-    let mut tmp_file = env::temp_dir();
-    tmp_file.push("liner_test_file123.txt");
+    let tmp = TempFile::new("truncating");
+    let tmp_file = &tmp.0;
 
     {
         let mut h = History::new();
-        let _ = h.set_file_name_and_load_history(&tmp_file).unwrap();
+        let _ = h.set_file_name_and_load_history(tmp_file).unwrap();
         h.set_max_history_size(5);
-        for bytes in b'a'..b'z' {
+        for bytes in b'a'..=b'z' {
             h.push(Buffer::from(format!("{}", bytes as char))).unwrap();
         }
         let r = h.commit_to_file();
-        assert_eq!(r.is_ok(), true);
+        assert!(r.is_ok());
     }
 
-    let f = fs::File::open(&tmp_file).unwrap();
+    let f = fs::File::open(tmp_file).unwrap();
     let r = BufReader::new(f);
     let count = r.lines().count();
     assert_eq!(count, 5);
-
-    fs::remove_file(tmp_file).unwrap();
 }
 
-static TEXT: &'static str = "a
+static TEXT: &str = "a
 b
 c
 d
@@ -125,17 +141,9 @@ d
 
 #[test]
 fn test_reading_from_file() {
-    let mut tmp_file = env::temp_dir();
-    tmp_file.push("liner_test_file456.txt");
-    {
-        let mut f = fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .open(tmp_file.clone())
-            .unwrap();
-        f.write_all(TEXT.as_bytes()).unwrap();
-    }
+    let tmp = TempFile::new("reading");
+    let tmp_file = tmp.0.clone();
+    fs::write(&tmp_file, TEXT).unwrap();
     let mut h = History::new();
     h.set_file_name_and_load_history(tmp_file).unwrap();
     assert_eq!(&h[0], "a");
@@ -146,8 +154,8 @@ fn test_reading_from_file() {
 
 #[test]
 fn test_shared_history() {
-    let mut tmp_file = env::temp_dir();
-    tmp_file.push("liner_shared_file456.txt");
+    let tmp = TempFile::new("shared");
+    let tmp_file = tmp.0.clone();
     {
         let mut _f = fs::OpenOptions::new()
             .write(true)
@@ -171,7 +179,7 @@ fn test_shared_history() {
     assert_eq!(h2.len(), 2);
     assert_eq!(h1.load_history(false).is_ok(), true);
     assert_eq!(h2.load_history(false).is_ok(), true);*/
-    assert_eq!(h1.load_history(false).is_ok(), true);
+    assert!(h1.load_history(false).is_ok());
     assert_eq!(h1.len(), 4);
     assert_eq!(h2.len(), 4);
     assert_eq!(&h1[0], "c");
@@ -189,7 +197,7 @@ fn test_shared_history() {
     assert_eq!(&h1[1], "d");
     assert_eq!(&h1[2], "b");
     assert_eq!(&h1[3], "a");
-    assert_eq!(h2.load_history(false).is_ok(), true);
+    assert!(h2.load_history(false).is_ok());
     assert_eq!(h2.len(), 4);
     assert_eq!(&h2[0], "b");
     assert_eq!(&h2[1], "a");
@@ -201,87 +209,209 @@ fn test_shared_history() {
     h1.push(Buffer::from("a")).unwrap();
     h1.set_search_context(Some("/a/b/3".to_string()));
     h1.push(Buffer::from("a")).unwrap();
-    assert_eq!(h2.load_history(false).is_ok(), true);
+    assert!(h2.load_history(false).is_ok());
     assert_eq!(&h2[1], "a");
     assert_eq!(h1.get_context(3).as_ref().unwrap().len(), 5);
-    assert_eq!(
+    assert!(
         h1.get_context(3)
             .as_ref()
             .unwrap()
-            .contains(&"/a".to_string()),
-        true
+            .contains(&"/a".to_string())
     );
-    assert_eq!(
+    assert!(
         h1.get_context(3)
             .as_ref()
             .unwrap()
-            .contains(&"/a/b".to_string()),
-        true
+            .contains(&"/a/b".to_string())
     );
-    assert_eq!(
+    assert!(
         h1.get_context(3)
             .as_ref()
             .unwrap()
-            .contains(&"/a/b/1".to_string()),
-        true
+            .contains(&"/a/b/1".to_string())
     );
-    assert_eq!(
+    assert!(
         h1.get_context(3)
             .as_ref()
             .unwrap()
-            .contains(&"/a/b/2".to_string()),
-        true
+            .contains(&"/a/b/2".to_string())
     );
-    assert_eq!(
+    assert!(
         h1.get_context(3)
             .as_ref()
             .unwrap()
-            .contains(&"/a/b/3".to_string()),
-        true
+            .contains(&"/a/b/3".to_string())
     );
     assert_eq!(h2.get_context(1).as_ref().unwrap().len(), 5);
-    assert_eq!(
+    assert!(
         h2.get_context(1)
             .as_ref()
             .unwrap()
-            .contains(&"/a".to_string()),
-        true
+            .contains(&"/a".to_string())
     );
-    assert_eq!(
+    assert!(
         h2.get_context(1)
             .as_ref()
             .unwrap()
-            .contains(&"/a/b".to_string()),
-        true
+            .contains(&"/a/b".to_string())
     );
-    assert_eq!(
+    assert!(
         h2.get_context(1)
             .as_ref()
             .unwrap()
-            .contains(&"/a/b/1".to_string()),
-        true
+            .contains(&"/a/b/1".to_string())
     );
-    assert_eq!(
+    assert!(
         h2.get_context(1)
             .as_ref()
             .unwrap()
-            .contains(&"/a/b/2".to_string()),
-        true
+            .contains(&"/a/b/2".to_string())
     );
-    assert_eq!(
+    assert!(
         h2.get_context(1)
             .as_ref()
             .unwrap()
-            .contains(&"/a/b/3".to_string()),
-        true
+            .contains(&"/a/b/3".to_string())
     );
     h1.set_search_context(Some("/a/b/4".to_string()));
     h1.push(Buffer::from("a")).unwrap();
     h1.set_search_context(Some("/a/b/1".to_string()));
     h1.push(Buffer::from("a")).unwrap();
-    assert_eq!(h2.load_history(false).is_ok(), true);
+    assert!(h2.load_history(false).is_ok());
     assert_eq!(h1.get_context(3).as_ref().unwrap().len(), 1);
-    assert_eq!(h1.get_context(3).as_ref().unwrap().get(0).unwrap(), "*");
+    assert_eq!(h1.get_context(3).as_ref().unwrap().first().unwrap(), "*");
     assert_eq!(h2.get_context(1).as_ref().unwrap().len(), 1);
-    assert_eq!(h2.get_context(1).as_ref().unwrap().get(0).unwrap(), "*");
+    assert_eq!(h2.get_context(1).as_ref().unwrap().first().unwrap(), "*");
+}
+
+#[test]
+fn test_multiline_history_file() {
+    // Issue #24, multiline entries were split into one entry per line when the
+    // history was loaded from the file.
+    let tmp = TempFile::new("multiline");
+    let entries = [
+        "single",
+        "first line\\\nsecond line",
+        "(defn f ()\n  (+ 1 2))",
+        "#starts with a hash",
+        "trailing newline\n",
+        "carriage\rreturn",
+        "\n",
+        "last",
+    ];
+    {
+        let mut h = History::new();
+        h.set_file_name_and_load_history(&tmp.0).unwrap();
+        h.set_search_context(Some("ctx".to_string()));
+        for e in entries {
+            h.push(e).unwrap();
+        }
+        assert_eq!(h.len(), entries.len());
+    }
+    // Pushes append to the file.
+    let mut h = History::new();
+    h.set_file_name_and_load_history(&tmp.0).unwrap();
+    assert_eq!(h.len(), entries.len());
+    for (i, e) in entries.iter().enumerate() {
+        assert_eq!(&h[i], *e);
+        assert_eq!(h.get_context(i), &Some(vec!["ctx".to_string()]));
+    }
+    // Commit rewrites the whole file.
+    h.commit_to_file().unwrap();
+    let mut h2 = History::new();
+    h2.set_file_name_and_load_history(&tmp.0).unwrap();
+    assert_eq!(h2.len(), entries.len());
+    for (i, e) in entries.iter().enumerate() {
+        assert_eq!(&h2[i], *e);
+    }
+    // The file size is current after the commit (no reload needed), and a
+    // reload still has the entries.
+    assert!(h.load_history(false).is_ok());
+    assert_eq!(h.len(), entries.len());
+    assert_eq!(&h[1], entries[1]);
+}
+
+#[test]
+fn test_history_file_format() {
+    let tmp = TempFile::new("format");
+    let mut h = History::new();
+    h.set_file_name_and_load_history(&tmp.0).unwrap();
+    h.push("one").unwrap();
+    h.push("two\nlines").unwrap();
+    h.push("#hash").unwrap();
+    let text = fs::read_to_string(&tmp.0).unwrap();
+    assert_eq!(text, "one\n#<ml>2\ntwo\nlines\n#<ml>1\n#hash\n");
+}
+
+#[test]
+fn test_history_file_old_format_and_bad_input() {
+    let tmp = TempFile::new("old_format");
+    let mut bytes = Vec::new();
+    // Comments are skipped, CRLF line endings are handled.
+    bytes.extend_from_slice(b"# a comment\r\nfirst\r\n");
+    // Invalid UTF-8 used to stop the load.
+    bytes.extend_from_slice(b"bad \xFF utf8\n");
+    bytes.extend_from_slice(b"#<ctx>/a:/b\nwith context\n");
+    // Truncated multiline entry at the end of the file.
+    bytes.extend_from_slice(b"after\n#<ml>3\nonly\n");
+    fs::write(&tmp.0, &bytes).unwrap();
+    let mut h = History::new();
+    h.set_file_name_and_load_history(&tmp.0).unwrap();
+    assert_eq!(h.len(), 5);
+    assert_eq!(&h[0], "first");
+    assert_eq!(&h[1], "bad \u{FFFD} utf8");
+    assert_eq!(&h[2], "with context");
+    assert_eq!(
+        h.get_context(2),
+        &Some(vec!["/a".to_string(), "/b".to_string()])
+    );
+    assert_eq!(h.get_context(3), &None);
+    assert_eq!(&h[3], "after");
+    assert_eq!(&h[4], "only");
+}
+
+#[test]
+fn test_history_throwaway() {
+    let tmp = TempFile::new("throwaway");
+    let mut h = History::new();
+    h.set_file_name_and_load_history(&tmp.0).unwrap();
+    h.push("keep").unwrap();
+    h.push_throwaway("oops").unwrap();
+    assert_eq!(h.len(), 2);
+    assert_eq!(&h[1], "oops");
+    // Throwaway items are not written to the file.
+    h.commit_to_file().unwrap();
+    let mut h2 = History::new();
+    h2.set_file_name_and_load_history(&tmp.0).unwrap();
+    assert_eq!(h2.len(), 1);
+    // And are removed by the next push.
+    h.push("next").unwrap();
+    assert_eq!(h.len(), 2);
+    assert_eq!(&h[0], "keep");
+    assert_eq!(&h[1], "next");
+}
+
+#[test]
+fn test_history_dedup_and_search() {
+    let mut h = History::new();
+    for item in ["ls", "cd /tmp", "ls -l", "ls", "echo ls"] {
+        h.push(item).unwrap();
+    }
+    // The older "ls" was removed.
+    assert_eq!(h.len(), 4);
+    assert_eq!(&h[3], "echo ls");
+    assert_eq!(h.get_newest_match(None, "ls"), Some(2));
+    assert_eq!(h.get_newest_match(Some(2), "ls"), Some(1));
+    assert_eq!(h.get_newest_match(Some(0), "ls"), None);
+    assert_eq!(h.search_index("ls"), vec![1, 2, 3]);
+    assert!(h.search_index("nothing").is_empty());
+    // Entries that contain the term first, then the ones that start with it.
+    assert_eq!(h.get_history_subset("ls"), vec![3, 1, 2]);
+    // Push the same as the last item does nothing.
+    h.push("echo ls").unwrap();
+    assert_eq!(h.len(), 4);
+    h.clear_history();
+    assert!(h.is_empty());
+    assert!(h.commit_to_file().is_err());
+    assert!(h.load_history(false).is_err());
 }

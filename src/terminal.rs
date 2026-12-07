@@ -1,114 +1,174 @@
 use crate::context::ColorClosure;
 use crate::prompt::Prompt;
-use crate::{util, Buffer, Cursor};
+use crate::{Buffer, Cursor, util};
 use sl_console::{clear, color, cursor};
-use std::cmp::Ordering;
 use std::fmt::Write;
 use std::io;
+use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthStr;
 
+/// A position on the terminal relative to the start of the prompt line, row 0
+/// is the (last) prompt line.  col can be equal to the terminal width, that
+/// means the terminal is in the "pending wrap" state (the last column was
+/// written to) and the next char goes to the next row.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Pos {
+    pub(crate) row: usize,
+    pub(crate) col: usize,
+}
+
+/// Width of a grapheme for layout purposes.  A carriage return is not written
+/// (see show_lines) so it has no width.
+fn grapheme_width(g: &str) -> usize {
+    if g == "\r" { 0 } else { g.width() }
+}
+
+/// A line to write to the terminal, carriage returns would move the cursor to
+/// the start of the row so they are removed.
+fn printable_line(line: &str) -> std::borrow::Cow<'_, str> {
+    if line.contains('\r') {
+        std::borrow::Cow::Owned(line.replace('\r', ""))
+    } else {
+        std::borrow::Cow::Borrowed(line)
+    }
+}
+
+/// Column a continuation line (line after a newline in the buffer) starts at,
+/// they are indented by the prompt width (cursor::Right stops at the last
+/// column).
+fn continuation_col(prompt_width: usize, width: usize) -> usize {
+    prompt_width.min(width.saturating_sub(1))
+}
+
+/// Position after writing prompt_width columns from the start of a line.
+fn prompt_end(prompt_width: usize, width: usize) -> Pos {
+    if prompt_width == 0 {
+        Pos::default()
+    } else {
+        Pos {
+            row: (prompt_width - 1) / width,
+            col: (prompt_width - 1) % width + 1,
+        }
+    }
+}
+
+/// Where a grapheme of width gw starting at pos is drawn (it moves to the next
+/// row if it does not fit on this one).
+fn draw_pos(pos: Pos, gw: usize, width: usize) -> Pos {
+    if pos.col + gw > width && pos.col > 0 {
+        Pos {
+            row: pos.row + 1,
+            col: 0,
+        }
+    } else {
+        pos
+    }
+}
+
+/// Advance pos over line (which must not contain a newline).
+fn advance(mut pos: Pos, line: &str, width: usize) -> Pos {
+    for g in line.graphemes(true) {
+        let gw = grapheme_width(g);
+        pos = draw_pos(pos, gw, width);
+        pos.col += gw;
+    }
+    pos
+}
+
+/// The position after a newline that follows pos.
+fn after_newline(pos: Pos, prompt_width: usize, width: usize) -> Pos {
+    Pos {
+        row: pos.row + 1,
+        col: continuation_col(prompt_width, width),
+    }
+}
+
+/// Layout information for the prompt and buffer.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Metrics {
     width: usize,
     prompt_width: usize,
-    new_total_width: usize,
-    new_total_width_to_cursor: usize,
-    new_num_lines: usize,
-}
-
-fn calc_width_to_cursor<I>(
-    prompt_width: usize,
-    buf_widths: I,
-    terminal_width: usize,
-    last_arg_newline: bool,
-) -> usize
-where
-    I: Iterator<Item = usize>,
-{
-    let mut total = 0;
-    for line in buf_widths {
-        if total % terminal_width != 0 {
-            total = ((total / terminal_width) + 1) * terminal_width;
-        }
-        total += prompt_width + line;
-    }
-    if total == 0 {
-        // no lines returned, treat buf_width as 0
-        total += prompt_width
-    } else if last_arg_newline {
-        if total % terminal_width != 0 {
-            total = ((total / terminal_width) + 1) * terminal_width;
-        }
-        total += prompt_width;
-    }
-    total
+    /// Where the terminal cursor is after writing the prompt and text (and
+    /// resolving a pending wrap at the end).
+    end: Pos,
+    /// The text ends exactly at the right margin.
+    end_pending_wrap: bool,
+    /// Where the cursor needs to be.
+    cursor: Pos,
 }
 
 impl Metrics {
-    pub fn new(
+    /// Compute the layout of prompt followed by the text with the cursor before
+    /// grapheme cursor_idx of text (clamped to the end of text).
+    pub(crate) fn from_text(prompt: &str, text: &str, cursor_idx: usize, width: usize) -> Self {
+        let width = width.max(1);
+        let prompt_width = util::last_prompt_line_width(prompt);
+        let mut pos = prompt_end(prompt_width, width);
+        let mut cursor = None;
+        for (i, g) in text.graphemes(true).enumerate() {
+            if g == "\n" || g == "\r\n" {
+                if i == cursor_idx {
+                    // The cursor can not be past the last column.
+                    cursor = Some(Pos {
+                        row: pos.row,
+                        col: pos.col.min(width - 1),
+                    });
+                }
+                pos = after_newline(pos, prompt_width, width);
+            } else {
+                let gw = grapheme_width(g);
+                pos = draw_pos(pos, gw, width);
+                if i == cursor_idx {
+                    // At the right margin (before a zero width grapheme) the
+                    // cursor shows where the next char goes.
+                    cursor = Some(if pos.col >= width {
+                        Pos {
+                            row: pos.row + 1,
+                            col: 0,
+                        }
+                    } else {
+                        pos
+                    });
+                }
+                pos.col += gw;
+            }
+        }
+        let end_pending_wrap = pos.col >= width;
+        if end_pending_wrap {
+            pos = Pos {
+                row: pos.row + 1,
+                col: 0,
+            };
+        }
+        Metrics {
+            width,
+            prompt_width,
+            end: pos,
+            end_pending_wrap,
+            cursor: cursor.unwrap_or(pos),
+        }
+    }
+
+    /// Metrics for the buffer (or the autosuggestion that is displayed instead).
+    pub(crate) fn new(
         prompt: &str,
         buf: &Buffer,
         cursor: &Cursor,
         autosuggestion: Option<&Buffer>,
     ) -> io::Result<Self> {
         let width = util::terminal_width()?;
-        let prompt_width = util::last_prompt_line_width(prompt);
-        let orig_buf_width = buf.line_widths();
-
-        let (buf_widths, buf_widths_end_newline) = match autosuggestion {
-            Some(suggestion) => (suggestion.line_widths(), suggestion.is_last_arg_newline()),
-            None => (orig_buf_width, buf.is_last_arg_newline()),
-        };
-
-        // Width of the current buffer lines (including autosuggestion) from the start to the cursor
-        let (buf_widths_to_cursor, buf_widths_cursor_end_newline) = match autosuggestion {
-            // Cursor might overrun autosuggestion with history search.
-            Some(suggestion) if cursor.curr_grapheme() < suggestion.num_graphemes() => (
-                suggestion.line_width_until(cursor.curr_grapheme()),
-                suggestion.is_last_arg_newline(),
-            ),
-            _ => (
-                buf.line_width_until(cursor.curr_grapheme()),
-                buf.is_last_arg_newline(),
-            ),
-        };
-
-        // Total number of terminal spaces taken up by prompt and buffer
-        let new_total_width =
-            calc_width_to_cursor(prompt_width, buf_widths, width, buf_widths_end_newline);
-        let new_total_width_to_cursor = calc_width_to_cursor(
-            prompt_width,
-            buf_widths_to_cursor,
+        let text = autosuggestion.unwrap_or(buf);
+        Ok(Self::from_text(
+            prompt,
+            text.range_graphemes_all().slice(),
+            cursor.curr_grapheme(),
             width,
-            buf_widths_cursor_end_newline,
-        );
-
-        let new_num_lines = (new_total_width + width) / width;
-
-        Ok(Metrics {
-            width,
-            prompt_width,
-            new_total_width,
-            new_total_width_to_cursor,
-            new_num_lines,
-        })
+        ))
     }
 
-    pub fn term_cursor_line(&self) -> usize {
-        (self.new_total_width_to_cursor + self.width) / self.width
-    }
-
-    pub fn cursor_line_diff(&self) -> isize {
-        self.new_num_lines as isize - self.term_cursor_line() as isize
-    }
-
-    pub fn at_end_of_line(&self) -> bool {
-        self.new_total_width % self.width == 0
-    }
-
-    pub fn cursor_col_diff(&self) -> isize {
-        self.new_total_width as isize
-            - self.new_total_width_to_cursor as isize
-            - self.cursor_line_diff() * self.width as isize
+    /// Number of terminal rows the prompt and text use.
+    pub(crate) fn num_rows(&self) -> usize {
+        self.end.row + 1
     }
 }
 
@@ -131,8 +191,33 @@ pub struct Terminal<'a> {
 }
 
 fn fmt_io_err(err: std::fmt::Error) -> io::Error {
-    let msg = format!("{}", err);
-    io::Error::new(io::ErrorKind::Other, msg)
+    io::Error::other(err.to_string())
+}
+
+/// Clamp a count to what a cursor movement escape takes.
+fn to_u16(n: usize) -> u16 {
+    n.min(u16::MAX as usize) as u16
+}
+
+/// Truncate s to at most max_width columns, ending with … if truncated.
+fn truncate_to_width(s: &str, max_width: usize) -> String {
+    if s.width() <= max_width {
+        return s.to_string();
+    }
+    let mut res = String::new();
+    let mut w = 0;
+    for g in s.graphemes(true) {
+        let gw = grapheme_width(g);
+        if w + gw + 1 > max_width {
+            break;
+        }
+        res.push_str(g);
+        w += gw;
+    }
+    if max_width > 0 {
+        res.push('…');
+    }
+    res
 }
 
 impl<'a> Terminal<'a> {
@@ -152,10 +237,13 @@ impl<'a> Terminal<'a> {
     }
 
     pub fn make_prompt(&mut self, prompt: Prompt) -> io::Result<Prompt> {
+        // If the previous output did not end with a newline the ⏎ will be
+        // left at its end and the prompt starts on the next line, otherwise
+        // the ⏎ and padding wrap back to an empty line which is cleared.
         self.out.write_all("⏎".as_bytes())?;
-        for _ in 0..(util::terminal_width().unwrap_or(80) - 1) {
-            self.out.write_all(b" ")?; // if the line is not empty, overflow on next line
-        }
+        let width = util::terminal_width().unwrap_or(80);
+        let padding = " ".repeat(width.saturating_sub(1));
+        self.out.write_all(padding.as_bytes())?;
         self.out.write_all("\r \r".as_bytes())?; // Erase the "⏎" if nothing overwrites it
         let Prompt {
             prefix,
@@ -196,9 +284,9 @@ impl<'a> Terminal<'a> {
             }
             Some(_) => {
                 if let Some((old_line, colorized)) = &self.color_lines {
-                    if line.starts_with(old_line) {
+                    if let Some(rest) = line.strip_prefix(old_line.as_str()) {
                         let mut new_line = colorized.clone();
-                        new_line.push_str(&line[old_line.len()..]);
+                        new_line.push_str(rest);
                         new_line
                     } else {
                         line.to_owned()
@@ -211,21 +299,16 @@ impl<'a> Terminal<'a> {
         }
     }
 
-    fn display_with_suggest(
-        &mut self,
-        line: &str,
-        is_search: bool,
-        buf_num_remaining_bytes: usize,
-    ) -> io::Result<()> {
-        let start = self.colorize(&line[..buf_num_remaining_bytes]);
-        if is_search {
-            write!(self.buf, "{}", color::Yellow.fg_str()).map_err(fmt_io_err)?;
+    /// Write line where the first buf_bytes bytes are from the buffer and the
+    /// rest from the autosuggestion.
+    fn display_with_suggest(&mut self, line: &str, mut buf_bytes: usize) -> io::Result<()> {
+        while !line.is_char_boundary(buf_bytes) {
+            buf_bytes -= 1;
         }
-        write!(self.buf, "{}", start).map_err(fmt_io_err)?;
-        if !is_search {
-            write!(self.buf, "{}", color::Yellow.fg_str()).map_err(fmt_io_err)?;
-        }
-        self.buf.push_str(&line[buf_num_remaining_bytes..]);
+        let start = self.colorize(&printable_line(&line[..buf_bytes]));
+        self.buf.push_str(&start);
+        write!(self.buf, "{}", color::Yellow.fg_str()).map_err(fmt_io_err)?;
+        self.buf.push_str(&printable_line(&line[buf_bytes..]));
         Ok(())
     }
 
@@ -239,89 +322,140 @@ impl<'a> Terminal<'a> {
         write!(self.buf, "{}", prompt).map_err(fmt_io_err)
     }
 
+    /// Write the completion list into output_buf, using at most max_rows rows
+    /// of a terminal width columns wide.  Returns the number of rows written
+    /// (the last row is not terminated with a newline).
+    ///
+    /// Rows never use the last column (so the terminal does not wrap) and if
+    /// there are more rows than fit the rows around the highlighted completion
+    /// are shown followed by a status row.
     fn print_completion_list(
         completions: &[String],
         highlighted: Option<usize>,
         output_buf: &mut String,
+        width: usize,
+        max_rows: usize,
     ) -> io::Result<usize> {
-        use std::cmp::max;
+        if completions.is_empty() {
+            return Ok(0);
+        }
+        // Never write to the last column.
+        let avail = width.saturating_sub(1).max(1);
+        let max_word_width = completions.iter().map(|c| c.width()).max().unwrap_or(0);
+        // Two spaces between columns (not after the last one).
+        let col_width = max_word_width + 2;
+        let cols = ((avail + 2) / col_width).max(1);
+        let total_rows = completions.len().div_ceil(cols);
+        let max_rows = max_rows.max(1);
 
-        let (w, _) = sl_console::terminal_size()?;
+        let (first_row, num_rows, status) = if total_rows <= max_rows {
+            (0, total_rows, false)
+        } else {
+            // Reserve a row for the status line (if there is room for it).
+            let status = max_rows > 1;
+            let page_rows = if status { max_rows - 1 } else { 1 };
+            let highlighted_row = highlighted.map_or(0, |i| i / cols);
+            let first_row = (highlighted_row / page_rows) * page_rows;
+            (first_row, page_rows.min(total_rows - first_row), status)
+        };
 
-        // XXX wide character support
-        let max_word_size = completions.iter().fold(1, |m, x| max(m, x.chars().count()));
-        let cols = max(1, w as usize / (max_word_size));
-        let col_width = 2 + w as usize / cols;
-        let cols = max(1, w as usize / col_width);
-
-        let lines = completions.len() / cols;
-
-        let mut i = 0;
-        for (index, com) in completions.iter().enumerate() {
-            match i.cmp(&cols) {
-                Ordering::Greater => unreachable!(),
-                Ordering::Less => {}
-                Ordering::Equal => {
-                    output_buf.push_str("\r\n");
-                    i = 0;
+        let mut rows_written = 0;
+        for row in first_row..first_row + num_rows {
+            if rows_written > 0 {
+                output_buf.push_str("\r\n");
+            }
+            for col in 0..cols {
+                let index = row * cols + col;
+                let Some(com) = completions.get(index) else {
+                    break;
+                };
+                let last_col = col + 1 == cols || index + 1 == completions.len();
+                // The last column gets whatever is left of the row.
+                let max_width = if last_col {
+                    avail - col * col_width
+                } else {
+                    max_word_width
+                };
+                let text = truncate_to_width(com, max_width);
+                let highlight = Some(index) == highlighted;
+                if highlight {
+                    write!(
+                        output_buf,
+                        "{}{}",
+                        color::Black.fg_str(),
+                        color::White.bg_str()
+                    )
+                    .map_err(fmt_io_err)?;
+                }
+                output_buf.push_str(&text);
+                if highlight {
+                    write!(
+                        output_buf,
+                        "{}{}",
+                        color::Reset.bg_str(),
+                        color::Reset.fg_str()
+                    )
+                    .map_err(fmt_io_err)?;
+                }
+                if !last_col {
+                    output_buf.push_str(&" ".repeat(col_width - text.width()));
                 }
             }
-
-            if Some(index) == highlighted {
-                write!(
-                    output_buf,
-                    "{}{}",
-                    color::Black.fg_str(),
-                    color::White.bg_str()
-                )
-                .map_err(fmt_io_err)?;
-            }
-            write!(output_buf, "{:<1$}", com, col_width).map_err(fmt_io_err)?;
-            if Some(index) == highlighted {
-                write!(
-                    output_buf,
-                    "{}{}",
-                    color::Reset.bg_str(),
-                    color::Reset.fg_str()
-                )
-                .map_err(fmt_io_err)?;
-            }
-
-            i += 1;
+            rows_written += 1;
+        }
+        if status {
+            let first = first_row * cols + 1;
+            let last = ((first_row + num_rows) * cols).min(completions.len());
+            let line = format!("[{}-{} of {}]", first, last, completions.len());
+            output_buf.push_str("\r\n");
+            output_buf.push_str(&truncate_to_width(&line, avail));
+            rows_written += 1;
         }
 
-        Ok(lines)
+        Ok(rows_written)
     }
 
     pub fn clear_after_cursor(&mut self) -> io::Result<()> {
+        // Turn off mouse reporting and application cursor key mode.
         self.buf.push_str("\x1B[?1000l\x1B[?1l");
 
         if self.term_cursor_line > 1 {
-            write!(self.buf, "{}", cursor::Up(self.term_cursor_line as u16 - 1))
-                .map_err(fmt_io_err)?;
+            write!(
+                self.buf,
+                "{}",
+                cursor::Up(to_u16(self.term_cursor_line - 1))
+            )
+            .map_err(fmt_io_err)?;
         }
 
         write!(self.buf, "\r{}", clear::AfterCursor).map_err(fmt_io_err)
     }
 
+    /// If showing completions write them, uses at most max_rows rows.  Returns
+    /// the number of rows used.
     pub fn maybe_write_completions(
         &mut self,
         show_completions_hint: Option<&(Vec<String>, Option<usize>)>,
+        max_rows: usize,
     ) -> io::Result<usize> {
         // If we're cycling through completions, show those
         let mut completion_lines = 0;
         if let Some((completions, i)) = show_completions_hint {
-            completion_lines = 1 + Self::print_completion_list(completions, *i, self.buf)?;
-            self.buf.push_str("\r\n");
+            let width = util::terminal_width()?;
+            completion_lines =
+                Self::print_completion_list(completions, *i, self.buf, width, max_rows)?;
+            if completion_lines > 0 {
+                self.buf.push_str("\r\n");
+            }
         }
         Ok(completion_lines)
     }
 
+    /// Write the buffer (or the autosuggestion) after the prompt.
     pub(crate) fn show_lines(
         &mut self,
         buf: &Buffer,
         autosuggestion: Option<&Buffer>,
-        show_autosuggest: bool,
         metrics: Metrics,
         is_search: bool,
     ) -> io::Result<()> {
@@ -329,70 +463,76 @@ impl<'a> Terminal<'a> {
         // We get the number of bytes in the buffer (but NOT the autosuggestion).
         // Then, we loop and subtract from that number until it's 0, in which case we are printing
         // the autosuggestion from here on (in a different color).
-        let (lines, lines_len) = match autosuggestion {
-            Some(suggestion) if show_autosuggest => (suggestion.lines(), suggestion.num_lines()),
-            _ => (buf.lines(), buf.num_lines()),
+        let lines = match autosuggestion {
+            Some(suggestion) => suggestion.lines(),
+            None => buf.lines(),
         };
         let mut buf_num_remaining_bytes = buf.num_bytes();
+        // Lines after the buffer are all autosuggestion.
+        let suggestion_after_buf = autosuggestion.is_some() && !buf.is_empty();
+        let width = metrics.width;
+        let mut pos = prompt_end(metrics.prompt_width, width);
 
         for (i, line) in lines.enumerate() {
             if i > 0 {
-                write!(self.buf, "{}", cursor::Right(metrics.prompt_width as u16))
-                    .map_err(fmt_io_err)?;
+                // A line that ended in the last column leaves the terminal in
+                // the pending wrap state, a space then CR moves to the start of
+                // the next row on terminals with or without the deferred wrap.
+                if pos.col >= width {
+                    self.buf.push_str(" \r");
+                } else {
+                    self.buf.push_str("\r\n");
+                }
+                pos = after_newline(pos, metrics.prompt_width, width);
+                if pos.col > 0 {
+                    write!(self.buf, "{}", cursor::Right(to_u16(pos.col))).map_err(fmt_io_err)?;
+                }
             }
+            pos = advance(pos, line, width);
 
-            if buf_num_remaining_bytes == 0 {
-                self.buf.push_str(line);
-            } else if line.as_bytes().len() > buf_num_remaining_bytes {
-                self.display_with_suggest(line, is_search, buf_num_remaining_bytes)?;
-                buf_num_remaining_bytes = 0;
-            } else {
-                buf_num_remaining_bytes -= line.as_bytes().len();
-                let written_line = self.colorize(line);
-                if is_search {
+            if is_search && autosuggestion.is_some() {
+                // The search match is all highlighted.
+                write!(self.buf, "{}", color::Yellow.fg_str()).map_err(fmt_io_err)?;
+                self.buf.push_str(&printable_line(line));
+            } else if buf_num_remaining_bytes == 0 {
+                if suggestion_after_buf {
                     write!(self.buf, "{}", color::Yellow.fg_str()).map_err(fmt_io_err)?;
                 }
+                self.buf.push_str(&printable_line(line));
+            } else if line.len() > buf_num_remaining_bytes {
+                self.display_with_suggest(line, buf_num_remaining_bytes)?;
+                buf_num_remaining_bytes = 0;
+            } else {
+                // Count the newline as well.
+                buf_num_remaining_bytes = buf_num_remaining_bytes.saturating_sub(line.len() + 1);
+                let written_line = self.colorize(&printable_line(line));
                 self.buf.push_str(&written_line);
-            }
-            if i + 1 < lines_len {
-                self.buf.push_str("\r\n");
             }
         }
         Ok(())
     }
 
+    /// Finish the display, put the terminal cursor at the editor's cursor and
+    /// write everything out.
     pub(crate) fn display(&mut self, metrics: Metrics, completion_lines: usize) -> io::Result<()> {
-        // at the end of the line, move the cursor down a line
-        if metrics.at_end_of_line() {
-            self.buf.push_str("\r\n");
+        // At the end of the last column, move to the next row (see show_lines).
+        if metrics.end_pending_wrap {
+            self.buf.push_str(" \r");
         }
 
-        // The term cursor is now on the bottom line. We may need to move the term cursor up
-        // to the line where the true cursor is.
-        let cursor_line_diff = metrics.cursor_line_diff();
-        match cursor_line_diff.cmp(&0) {
-            Ordering::Greater => {
-                write!(self.buf, "{}", cursor::Up(cursor_line_diff as u16)).map_err(fmt_io_err)?;
-            }
-            Ordering::Less => unreachable!(),
-            Ordering::Equal => {}
+        // The term cursor is now on the bottom row. We may need to move it up
+        // to the row where the true cursor is.
+        let up = metrics.end.row.saturating_sub(metrics.cursor.row);
+        if up > 0 {
+            write!(self.buf, "{}", cursor::Up(to_u16(up))).map_err(fmt_io_err)?;
+        }
+        self.buf.push('\r');
+        if metrics.cursor.col > 0 {
+            write!(self.buf, "{}", cursor::Right(to_u16(metrics.cursor.col)))
+                .map_err(fmt_io_err)?;
         }
 
-        // Now that we are on the right line, we must move the term cursor left or right
-        // to match the true cursor.
-        let cursor_col_diff = metrics.cursor_col_diff();
-        match cursor_col_diff.cmp(&0) {
-            Ordering::Greater => {
-                write!(self.buf, "{}", cursor::Left(cursor_col_diff as u16)).map_err(fmt_io_err)?
-            }
-            Ordering::Less => {
-                write!(self.buf, "{}", cursor::Right((-cursor_col_diff) as u16))
-                    .map_err(fmt_io_err)?;
-            }
-            Ordering::Equal => {}
-        }
-
-        self.term_cursor_line = completion_lines + metrics.term_cursor_line();
+        self.term_cursor_line = completion_lines + metrics.cursor.row + 1;
 
         write!(
             self.buf,
@@ -423,88 +563,144 @@ mod tests {
     use super::*;
     use crate::DefaultEditorRules;
 
+    fn pos(row: usize, col: usize) -> Pos {
+        Pos { row, col }
+    }
+
     #[test]
     fn test_metrics_cursor_beg_no_autosuggestion() {
-        let prompt = "&>";
-
         let rules = DefaultEditorRules::default();
         let cur = Cursor::new_with_divider(&rules);
 
         let buf = Buffer::from("hello hello".to_owned());
-        let autosuggestion = Buffer::default();
-        let m = Metrics::new(prompt, &buf, &cur, Some(&autosuggestion)).unwrap();
+        let m = Metrics::new("&>", &buf, &cur, None).unwrap();
         assert_eq!(m.width, 80);
         assert_eq!(m.prompt_width, 2);
-        assert_eq!(m.new_total_width, 2);
-        assert_eq!(m.new_total_width_to_cursor, 2);
-        assert_eq!(m.new_num_lines, 1);
+        assert_eq!(m.end, pos(0, 13));
+        assert_eq!(m.cursor, pos(0, 2));
+        assert_eq!(m.num_rows(), 1);
     }
 
     #[test]
     fn test_metrics_cursor_end_no_autosuggestion() {
-        let prompt = "&>";
-
         let rules = DefaultEditorRules::default();
         let mut cur = Cursor::new_with_divider(&rules);
         let buf = Buffer::from("hello hello".to_owned());
         cur.move_cursor_to_end_of_line(&buf);
-        let autosuggestion = Buffer::from("".to_owned());
-        let m = Metrics::new(prompt, &buf, &cur, Some(&autosuggestion)).unwrap();
-        assert_eq!(m.width, 80);
-        assert_eq!(m.prompt_width, 2);
-        assert_eq!(m.new_total_width, 2);
-        assert_eq!(m.new_total_width_to_cursor, 13);
-        assert_eq!(m.new_num_lines, 1);
+        let m = Metrics::new("&>", &buf, &cur, None).unwrap();
+        assert_eq!(m.end, pos(0, 13));
+        assert_eq!(m.cursor, pos(0, 13));
     }
 
     #[test]
     fn test_metrics_cursor_beg_with_autosuggestion() {
-        let prompt = "&>";
-
         let rules = DefaultEditorRules::default();
         let cur = Cursor::new_with_divider(&rules);
         let buf = Buffer::from("hello hello".to_owned());
         let autosuggestion = Buffer::from("hello hello hello".to_owned());
-        let m = Metrics::new(prompt, &buf, &cur, Some(&autosuggestion)).unwrap();
-        assert_eq!(m.width, 80);
-        assert_eq!(m.prompt_width, 2);
-        assert_eq!(m.new_total_width, 19);
-        assert_eq!(m.new_total_width_to_cursor, 2);
-        assert_eq!(m.new_num_lines, 1);
+        let m = Metrics::new("&>", &buf, &cur, Some(&autosuggestion)).unwrap();
+        assert_eq!(m.end, pos(0, 19));
+        assert_eq!(m.cursor, pos(0, 2));
     }
 
     #[test]
     fn test_metrics_cursor_end_with_autosuggestion() {
-        let prompt = "&>";
-
         let rules = DefaultEditorRules::default();
         let mut cur = Cursor::new_with_divider(&rules);
         let buf = Buffer::from("hello hello".to_owned());
         cur.move_cursor_to_end_of_line(&buf);
         let autosuggestion = Buffer::from("hello hello hello".to_owned());
-        let m = Metrics::new(prompt, &buf, &cur, Some(&autosuggestion)).unwrap();
-        assert_eq!(m.width, 80);
-        assert_eq!(m.prompt_width, 2);
-        assert_eq!(m.new_total_width, 19);
-        assert_eq!(m.new_total_width_to_cursor, 13);
-        assert_eq!(m.new_num_lines, 1);
+        let m = Metrics::new("&>", &buf, &cur, Some(&autosuggestion)).unwrap();
+        assert_eq!(m.end, pos(0, 19));
+        assert_eq!(m.cursor, pos(0, 13));
     }
 
     #[test]
     fn test_metrics_cursor_multiline() {
-        let prompt = "&>";
-
         let rules = DefaultEditorRules::default();
         let mut cur = Cursor::new_with_divider(&rules);
-        let buf = Buffer::from("hello hello\nhello hello\nhello hello\nhello hello\nhello hello\nhello hello\nhello hello\nhello hello\nhello hello\nhello hello\nhello hello\nhello hello\n".to_owned());
+        let buf = Buffer::from("hello hello\n".repeat(12));
         cur.move_cursor_to_end_of_line(&buf);
-        let autosuggestion = Buffer::from("".to_owned());
-        let m = Metrics::new(prompt, &buf, &cur, Some(&autosuggestion)).unwrap();
-        assert_eq!(m.width, 80);
-        assert_eq!(m.prompt_width, 2);
-        assert_eq!(m.new_total_width, 2);
-        assert_eq!(m.new_total_width_to_cursor, 962);
-        assert_eq!(m.new_num_lines, 1);
+        let m = Metrics::new("&>", &buf, &cur, None).unwrap();
+        // 12 lines plus the empty line after the last newline (indented by the
+        // prompt width).
+        assert_eq!(m.end, pos(12, 2));
+        assert_eq!(m.cursor, pos(12, 2));
+        assert_eq!(m.num_rows(), 13);
+    }
+
+    #[test]
+    fn test_metrics_trailing_newline_cursor_on_new_line() {
+        // Issue #21, after a backslash newline the cursor is on the new line.
+        let m = Metrics::from_text("$ ", "echo \\\n", 7, 80);
+        assert_eq!(m.cursor, pos(1, 2));
+        assert_eq!(m.end, pos(1, 2));
+        // Cursor before the newline.
+        let m = Metrics::from_text("$ ", "echo \\\n", 6, 80);
+        assert_eq!(m.cursor, pos(0, 8));
+    }
+
+    #[test]
+    fn test_metrics_wrapping() {
+        // Exactly fills a row: pending wrap, the cursor goes to the next row.
+        let text = "a".repeat(8);
+        let m = Metrics::from_text("$ ", &text, 8, 10);
+        assert!(m.end_pending_wrap);
+        assert_eq!(m.end, pos(1, 0));
+        assert_eq!(m.cursor, pos(1, 0));
+        // One more char.
+        let text = "a".repeat(9);
+        let m = Metrics::from_text("$ ", &text, 9, 10);
+        assert!(!m.end_pending_wrap);
+        assert_eq!(m.end, pos(1, 1));
+        assert_eq!(m.cursor, pos(1, 1));
+        let m = Metrics::from_text("$ ", &text, 3, 10);
+        assert_eq!(m.cursor, pos(0, 5));
+        let m = Metrics::from_text("$ ", &text, 8, 10);
+        assert_eq!(m.cursor, pos(1, 0));
+        // Empty prompt and buffer, no pending wrap (used to move a row down).
+        let m = Metrics::from_text("", "", 0, 10);
+        assert!(!m.end_pending_wrap);
+        assert_eq!(m.end, pos(0, 0));
+        // Empty line after a newline is not a pending wrap.
+        let m = Metrics::from_text("", "abc\n", 4, 10);
+        assert!(!m.end_pending_wrap);
+        assert_eq!(m.end, pos(1, 0));
+    }
+
+    #[test]
+    fn test_metrics_wide_chars() {
+        // A wide char that does not fit in the last column wraps early.
+        let text = format!("{}\u{1f980}", "a".repeat(7));
+        let m = Metrics::from_text("$ ", &text, 8, 10);
+        assert_eq!(m.end, pos(1, 2));
+        assert_eq!(m.cursor, pos(1, 2));
+        let m = Metrics::from_text("$ ", &text, 7, 10);
+        assert_eq!(m.cursor, pos(1, 0));
+        // Wide chars in the prompt.
+        let m = Metrics::from_text("\u{1f980} ", "ab", 2, 80);
+        assert_eq!(m.cursor, pos(0, 5));
+    }
+
+    #[test]
+    fn test_metrics_full_line_then_newline() {
+        // A line exactly filling the row followed by a newline does not use an
+        // extra row.
+        let text = format!("{}\nb", "a".repeat(8));
+        let m = Metrics::from_text("$ ", &text, 10, 10);
+        assert_eq!(m.end, pos(1, 3));
+        // Cursor right before the newline is shown in the last column.
+        let m = Metrics::from_text("$ ", &text, 8, 10);
+        assert_eq!(m.cursor, pos(0, 9));
+    }
+
+    #[test]
+    fn test_metrics_long_prompt() {
+        let m = Metrics::from_text(&"p".repeat(10), "ab", 0, 10);
+        assert_eq!(m.cursor, pos(1, 0));
+        assert_eq!(m.end, pos(1, 2));
+        let m = Metrics::from_text(&"p".repeat(12), "", 0, 10);
+        assert_eq!(m.end, pos(1, 2));
     }
 
     #[test]
@@ -513,5 +709,217 @@ mod tests {
         assert!(newline.is_last_arg_newline());
         let carriage_return = Buffer::from("\n\r".to_owned());
         assert!(carriage_return.is_last_arg_newline());
+    }
+
+    fn completion_list(
+        completions: &[&str],
+        highlighted: Option<usize>,
+        width: usize,
+        max_rows: usize,
+    ) -> (usize, String) {
+        let completions: Vec<String> = completions.iter().map(|s| s.to_string()).collect();
+        let mut out = String::new();
+        let rows =
+            Terminal::print_completion_list(&completions, highlighted, &mut out, width, max_rows)
+                .unwrap();
+        (rows, out)
+    }
+
+    /// Check rows matches the output and that no row reaches the last column.
+    fn check_rows(rows: usize, out: &str, width: usize) {
+        let lines: Vec<&str> = out.split("\r\n").collect();
+        assert_eq!(rows, lines.len(), "rows does not match output {:?}", out);
+        for line in lines {
+            let w = util::remove_codes(line).width();
+            assert!(w < width, "line {:?} is {} wide (width {})", line, w, width);
+        }
+    }
+
+    #[test]
+    fn test_completion_list_rows() {
+        // Regression: the row count was one too many when the number of
+        // completions was a multiple of the columns (the display moved up an
+        // extra row on every tab, sliding up the screen).
+        for n in 1usize..=12 {
+            let completions: Vec<String> = (0..n).map(|i| format!("item{:02}", i)).collect();
+            let completions: Vec<&str> = completions.iter().map(|s| s.as_str()).collect();
+            // 6 wide items + 2 spaces, 3 columns in 29 columns.
+            let (rows, out) = completion_list(&completions, None, 30, 24);
+            assert_eq!(rows, n.div_ceil(3), "{} completions", n);
+            check_rows(rows, &out, 30);
+        }
+    }
+
+    #[test]
+    fn test_completion_list_exact_width() {
+        // Rows that would exactly fill the terminal used to wrap on some
+        // terminals.
+        let (rows, out) = completion_list(&["aaaa", "bbbb", "cccc", "dddd"], None, 12, 24);
+        check_rows(rows, &out, 12);
+        assert_eq!(rows, 2);
+    }
+
+    #[test]
+    fn test_completion_list_wide_and_long() {
+        // Wide chars are measured in columns, not chars.
+        let wide = "\u{1f980}\u{1f980}\u{1f980}";
+        let (rows, out) = completion_list(&[wide, wide, wide, wide], None, 20, 24);
+        check_rows(rows, &out, 20);
+        // Completions wider than the terminal are truncated.
+        let long = "x".repeat(100);
+        let (rows, out) = completion_list(&[&long, "short"], Some(0), 20, 24);
+        assert_eq!(rows, 2);
+        check_rows(rows, &out, 20);
+        assert!(out.contains('…'));
+    }
+
+    #[test]
+    fn test_completion_list_paging() {
+        let completions: Vec<String> = (0..100).map(|i| format!("{:03}", i)).collect();
+        let completions: Vec<&str> = completions.iter().map(|s| s.as_str()).collect();
+        // 3 wide items (5 wide columns, the last without the gap) in 19
+        // columns: 4 per row, 25 rows; at most 10 rows (9 + status).
+        let (rows, out) = completion_list(&completions, None, 20, 10);
+        assert_eq!(rows, 10);
+        check_rows(rows, &out, 20);
+        assert!(out.starts_with("000  001  002  003\r\n"), "{:?}", out);
+        assert!(out.ends_with("[1-36 of 100]"));
+        // The page with the highlighted completion is shown.
+        let (rows, out) = completion_list(&completions, Some(50), 20, 10);
+        assert_eq!(rows, 10);
+        check_rows(rows, &out, 20);
+        assert!(out.contains("050"));
+        assert!(out.ends_with("[37-72 of 100]"));
+        // Last (partial) page.
+        let (rows, out) = completion_list(&completions, Some(99), 20, 10);
+        check_rows(rows, &out, 20);
+        assert!(out.ends_with("[73-100 of 100]"));
+        assert_eq!(rows, 8);
+        // Not enough room for a status row, just the highlighted row.
+        let (rows, out) = completion_list(&completions, Some(5), 20, 1);
+        assert_eq!(rows, 1);
+        assert!(out.contains("005"));
+        assert!(!out.contains("of 100"));
+    }
+
+    #[test]
+    fn test_show_lines_and_display() {
+        let mut out = Vec::new();
+        let mut buf = String::new();
+        let mut term = Terminal::new(None, &mut buf, &mut out);
+        let text = Buffer::from("line one\nline two");
+        let m = Metrics::from_text("$ ", "line one\nline two", 4, 80);
+        term.write_prompt("$ ").unwrap();
+        term.show_lines(&text, None, m, false).unwrap();
+        term.display(m, 0).unwrap();
+        assert_eq!(term.term_cursor_line, 1);
+        let s = String::from_utf8(out).unwrap();
+        // Continuation lines are indented by the prompt width, then the cursor
+        // moves up a row to column 6.
+        assert!(
+            s.starts_with("$ line one\r\n\x1B[2Cline two\x1B[1A\r\x1B[6C"),
+            "{:?}",
+            s
+        );
+    }
+
+    #[test]
+    fn test_display_pending_wrap() {
+        let mut out = Vec::new();
+        let mut buf = String::new();
+        let mut term = Terminal::new(None, &mut buf, &mut out);
+        let text = Buffer::from("abcdefgh");
+        let m = Metrics::from_text("$ ", "abcdefgh", 8, 10);
+        term.write_prompt("$ ").unwrap();
+        term.show_lines(&text, None, m, false).unwrap();
+        term.display(m, 2).unwrap();
+        // Two completion rows plus the second row of the text.
+        assert_eq!(term.term_cursor_line, 4);
+        let s = String::from_utf8(out).unwrap();
+        assert!(s.starts_with("$ abcdefgh \r\r"), "{:?}", s);
+    }
+
+    #[test]
+    fn test_search_display_multibyte() {
+        // In search mode the buffer is the search term, its byte length does
+        // not have to be a char boundary in the match (used to panic).
+        let mut out = Vec::new();
+        let mut buf = String::new();
+        let mut term = Terminal::new(None, &mut buf, &mut out);
+        let search = Buffer::from("\u{e9}");
+        let found = Buffer::from("a\u{e9}b");
+        let m = Metrics::from_text("$ ", "a\u{e9}b", 1, 80);
+        term.show_lines(&search, Some(&found), m, true).unwrap();
+        term.show_lines(&search, Some(&found), m, false).unwrap();
+        term.display(m, 0).unwrap();
+    }
+
+    #[test]
+    fn test_truncate_to_width() {
+        assert_eq!("abc", truncate_to_width("abc", 3));
+        assert_eq!("ab…", truncate_to_width("abcd", 3));
+        assert_eq!("\u{1f980}…", truncate_to_width("\u{1f980}\u{1f980}", 3));
+        assert_eq!("…", truncate_to_width("abc", 1));
+    }
+
+    #[test]
+    fn test_multiline_autosuggestion_color() {
+        // The suggestion lines after the buffer are drawn in the suggestion
+        // color (they looked like typed text when the buffer ended with a
+        // newline).
+        let mut out = Vec::new();
+        let mut buf = String::new();
+        let mut term = Terminal::new(None, &mut buf, &mut out);
+        let typed = Buffer::from("abc \\\n");
+        let suggestion = Buffer::from("abc \\\ndef");
+        let m = Metrics::from_text("$ ", "abc \\\ndef", 6, 80);
+        term.show_lines(&typed, Some(&suggestion), m, false)
+            .unwrap();
+        term.display(m, 0).unwrap();
+        let s = String::from_utf8(out).unwrap();
+        assert!(s.starts_with("abc \\\r\n\x1B[2C\x1B[38;5;3mdef"), "{:?}", s);
+        // Suggestion starting in the middle of a line, then more lines.
+        let mut out = Vec::new();
+        let mut buf = String::new();
+        let mut term = Terminal::new(None, &mut buf, &mut out);
+        let typed = Buffer::from("ab");
+        let suggestion = Buffer::from("abc\ndef");
+        let m = Metrics::from_text("$ ", "abc\ndef", 2, 80);
+        term.show_lines(&typed, Some(&suggestion), m, false)
+            .unwrap();
+        term.display(m, 0).unwrap();
+        let s = String::from_utf8(out).unwrap();
+        assert!(
+            s.starts_with("ab\x1B[38;5;3mc\r\n\x1B[2C\x1B[38;5;3mdef"),
+            "{:?}",
+            s
+        );
+    }
+
+    #[test]
+    fn test_carriage_return_in_buffer() {
+        // A \r in the buffer is not written (it moved the cursor to the start
+        // of the row and broke the layout).
+        let mut out = Vec::new();
+        let mut buf = String::new();
+        let mut term = Terminal::new(None, &mut buf, &mut out);
+        let text = Buffer::from("abcdefg\r\nxy");
+        let m = Metrics::from_text("$ ", "abcdefg\r\nxy", 9, 10);
+        assert_eq!(m.end, pos(1, 4));
+        term.show_lines(&text, None, m, false).unwrap();
+        term.display(m, 0).unwrap();
+        let s = String::from_utf8(out).unwrap();
+        assert!(s.starts_with("abcdefg\r\n\x1B[2Cxy\r\x1B[3C"), "{:?}", s);
+        let m = Metrics::from_text("$ ", "a\rb", 3, 10);
+        assert_eq!(m.end, pos(0, 4));
+    }
+
+    #[test]
+    fn test_zero_width_at_margin() {
+        // Cursor before a zero width grapheme at the right margin is at the
+        // start of the next row (a column past the margin was clamped).
+        let text = format!("{}\u{200b}", "a".repeat(8));
+        let m = Metrics::from_text("$ ", &text, 8, 10);
+        assert_eq!(m.cursor, pos(1, 0));
     }
 }

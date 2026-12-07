@@ -1,11 +1,10 @@
 use sl_console::event::{Key, KeyCode, KeyMod};
 use std::io;
-use unicode_width::UnicodeWidthStr;
 
-use crate::buffer::Buffer;
-use crate::cursor::CursorPosition;
 use crate::Editor;
 use crate::KeyMap;
+use crate::buffer::Buffer;
+use crate::cursor::CursorPosition;
 
 /// Emacs keybindings for `Editor`. This is the default for `Context::read_line()`.
 ///
@@ -26,7 +25,8 @@ use crate::KeyMap;
 /// ```
 #[derive(Default, Clone)]
 pub struct Emacs {
-    last_arg_fetch_index: Option<usize>,
+    /// History index and number of graphemes inserted by the last Alt-.
+    last_arg_fetch: Option<(usize, usize)>,
 }
 
 impl Emacs {
@@ -80,32 +80,34 @@ impl Emacs {
             return Ok(());
         }
 
-        let history_index = match self.last_arg_fetch_index {
-            Some(0) => return Ok(()),
-            Some(x) => x - 1,
+        let history_index = match self.last_arg_fetch {
+            Some((0, _)) => return Ok(()),
+            Some((x, _)) => x - 1,
             None => ed
                 .current_history_location()
                 .unwrap_or(ed.history().len() - 1),
         };
+        if history_index >= ed.history().len() {
+            return Ok(());
+        }
 
         // If did a last arg fetch just before this, we need to delete it so it can be replaced by
         // this last arg fetch.
-        if self.last_arg_fetch_index.is_some() {
-            let buffer_len = ed.current_buffer().num_graphemes();
-            if let Some(last_arg) = ed.current_buffer().last_arg() {
-                let width = last_arg.width();
-                ed.delete_until(buffer_len - width)?;
-            }
+        if let Some((_, inserted)) = self.last_arg_fetch {
+            let pos = ed.cursor().saturating_sub(inserted);
+            ed.delete_until(pos)?;
         }
 
         // Actually insert it
         let buf: Buffer = ed.history()[history_index].into();
+        let before = ed.current_buffer().num_graphemes();
         if let Some(last_arg) = buf.last_arg() {
             ed.insert_str_after_cursor(last_arg)?;
         }
+        let inserted = ed.current_buffer().num_graphemes() - before;
 
         // Edit the index in case the user does a last arg fetch again.
-        self.last_arg_fetch_index = Some(history_index);
+        self.last_arg_fetch = Some((history_index, inserted));
 
         Ok(())
     }
@@ -113,16 +115,17 @@ impl Emacs {
 
 impl KeyMap for Emacs {
     fn init<'a>(&mut self, _ed: &mut Editor<'a>) {
-        self.last_arg_fetch_index = None;
+        self.last_arg_fetch = None;
     }
 
     fn handle_key_core<'a>(&mut self, key: Key, ed: &mut Editor<'a>) -> io::Result<()> {
         match (key.code, key.mods) {
             (KeyCode::Char('.'), Some(KeyMod::Alt)) => {}
-            _ => self.last_arg_fetch_index = None,
+            _ => self.last_arg_fetch = None,
         }
 
         match (key.code, key.mods) {
+            (KeyCode::Backspace, Some(KeyMod::Alt)) => ed.delete_word_before_cursor(true),
             (KeyCode::Char(c), key_mod) => match key_mod {
                 None => ed.insert_after_cursor(c),
                 Some(KeyMod::Alt) => self.handle_alt_key(c, ed),
@@ -164,7 +167,7 @@ fn emacs_move_word(ed: &mut Editor, direction: EmacsMoveDir) -> io::Result<()> {
             Some(i)
         }
         CursorPosition::OnWordRightEdge(mut i) => {
-            if i < words.len() - 1 && direction == EmacsMoveDir::Right {
+            if i + 1 < words.len() && direction == EmacsMoveDir::Right {
                 i += 1;
             }
             Some(i)
@@ -397,7 +400,172 @@ mod tests {
             &mut ed,
             &mut EmptyCompleter,
         );
-        assert_eq!(res.is_ok(), true);
+        assert!(res.is_ok());
         assert_eq!(ed.current_buffer().to_string(), "not empt".to_string());
+    }
+
+    fn alt(c: char) -> Key {
+        Key::new_mod(KeyCode::Char(c), KeyMod::Alt)
+    }
+
+    #[test]
+    fn alt_backspace_deletes_word() {
+        let mut out = Vec::new();
+        let mut history = History::new();
+        let mut buf = String::with_capacity(512);
+        let rules = DefaultEditorRules::default();
+        let mut ed = Editor::new(
+            &mut out,
+            Prompt::from("prompt"),
+            None,
+            &mut history,
+            &mut buf,
+            &rules,
+        )
+        .unwrap();
+        let mut map = Emacs::new();
+        ed.insert_str_after_cursor("one two three").unwrap();
+        // sl-console reports Alt-Backspace as Backspace with Alt.
+        simulate_keys(
+            &mut map,
+            &mut ed,
+            [Key::new_mod(KeyCode::Backspace, KeyMod::Alt)].iter(),
+        );
+        assert_eq!(ed.current_buffer().to_string(), "one two ");
+        simulate_keys(
+            &mut map,
+            &mut ed,
+            [Key::new_mod(KeyCode::Char('w'), KeyMod::Ctrl)].iter(),
+        );
+        assert_eq!(ed.current_buffer().to_string(), "one ");
+    }
+
+    #[test]
+    fn last_arg_fetch() {
+        let mut out = Vec::new();
+        let mut history = History::new();
+        history.push("ls \u{65e5}\u{672c}\u{8a9e}").unwrap();
+        history.push("echo short").unwrap();
+        history.push("cat /etc/hosts").unwrap();
+        history.push("cat longer_argument").unwrap();
+        let mut buf = String::with_capacity(512);
+        let rules = DefaultEditorRules::default();
+        let mut ed = Editor::new(
+            &mut out,
+            Prompt::from("prompt"),
+            None,
+            &mut history,
+            &mut buf,
+            &rules,
+        )
+        .unwrap();
+        let mut map = Emacs::new();
+        ed.insert_str_after_cursor("vi ").unwrap();
+        simulate_keys(&mut map, &mut ed, [alt('.')].iter());
+        assert_eq!(ed.current_buffer().to_string(), "vi longer_argument");
+        // The whole argument, not the last unicode word.
+        simulate_keys(&mut map, &mut ed, [alt('.')].iter());
+        assert_eq!(ed.current_buffer().to_string(), "vi /etc/hosts");
+        simulate_keys(&mut map, &mut ed, [alt('.')].iter());
+        assert_eq!(ed.current_buffer().to_string(), "vi short");
+        // Wide chars, the previous arg used to be deleted by display width.
+        simulate_keys(&mut map, &mut ed, [alt('.')].iter());
+        assert_eq!(
+            ed.current_buffer().to_string(),
+            "vi \u{65e5}\u{672c}\u{8a9e}"
+        );
+        simulate_keys(&mut map, &mut ed, [alt('.')].iter());
+        assert_eq!(
+            ed.current_buffer().to_string(),
+            "vi \u{65e5}\u{672c}\u{8a9e}"
+        );
+        // Another key ends the fetch.
+        simulate_keys(
+            &mut map,
+            &mut ed,
+            [Key::new(KeyCode::Char(' ')), alt('.')].iter(),
+        );
+        assert_eq!(
+            ed.current_buffer().to_string(),
+            "vi \u{65e5}\u{672c}\u{8a9e} longer_argument"
+        );
+    }
+
+    #[test]
+    fn emacs_editing_keys() {
+        let mut out = Vec::new();
+        let mut history = History::new();
+        let mut buf = String::with_capacity(512);
+        let rules = DefaultEditorRules::default();
+        let mut ed = Editor::new(
+            &mut out,
+            Prompt::from("prompt"),
+            None,
+            &mut history,
+            &mut buf,
+            &rules,
+        )
+        .unwrap();
+        let mut map = Emacs::new();
+        let ctrl = |c| Key::new_mod(KeyCode::Char(c), KeyMod::Ctrl);
+        ed.insert_str_after_cursor("hello world").unwrap();
+        simulate_keys(&mut map, &mut ed, [ctrl('a'), ctrl('d')].iter());
+        assert_eq!(ed.current_buffer().to_string(), "ello world");
+        simulate_keys(&mut map, &mut ed, [ctrl('f'), ctrl('f'), ctrl('k')].iter());
+        assert_eq!(ed.current_buffer().to_string(), "el");
+        simulate_keys(&mut map, &mut ed, [ctrl('x')].iter());
+        assert_eq!(ed.current_buffer().to_string(), "ello world");
+        simulate_keys(&mut map, &mut ed, [ctrl('e'), ctrl('b'), ctrl('u')].iter());
+        assert_eq!(ed.current_buffer().to_string(), "d");
+        simulate_keys(&mut map, &mut ed, [alt('r')].iter());
+        assert_eq!(ed.current_buffer().to_string(), "");
+        // Ctrl-D with text is delete, not EOF.
+        simulate_keys(
+            &mut map,
+            &mut ed,
+            [
+                Key::new(KeyCode::Char('x')),
+                Key::new(KeyCode::Home),
+                ctrl('d'),
+            ]
+            .iter(),
+        );
+        assert_eq!(ed.current_buffer().to_string(), "");
+    }
+
+    #[test]
+    fn ctrl_c_ends_line() {
+        let mut out = Vec::new();
+        let mut history = History::new();
+        let mut buf = String::with_capacity(512);
+        let rules = DefaultEditorRules::default();
+        {
+            let mut ed = Editor::new(
+                &mut out,
+                Prompt::from("$ "),
+                None,
+                &mut history,
+                &mut buf,
+                &rules,
+            )
+            .unwrap();
+            let mut map = Emacs::new();
+            // Line ending in a backslash, Ctrl-C used to add a newline to it
+            // (and not end the line on the terminal).
+            ed.insert_str_after_cursor("abc \\").unwrap();
+            let res = map.handle_key(
+                Key::new_mod(KeyCode::Char('c'), KeyMod::Ctrl),
+                &mut ed,
+                &mut EmptyCompleter,
+            );
+            assert_eq!(res.unwrap_err().kind(), io::ErrorKind::Interrupted);
+            assert_eq!(ed.current_buffer().to_string(), "abc \\");
+        }
+        let s = String::from_utf8(out).unwrap();
+        assert!(
+            s.ends_with("$ abc \\\r\x1B[7C\x1B[39m\x1B[49m\r\n"),
+            "{:?}",
+            s
+        );
     }
 }

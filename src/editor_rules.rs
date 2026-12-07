@@ -30,7 +30,7 @@ pub fn last_non_ws_char_was_not_backslash(buf: &Buffer) -> bool {
 }
 
 /// When the Editor is trying to place the term cursor it needs to know how to divide the words to
-/// determine its [CursorPosition] state.
+/// determine its [`CursorPosition`](crate::CursorPosition) state.
 pub trait WordDivideRule {
     fn divide_words(&self, buf: &Buffer) -> Vec<(usize, usize)> {
         divide_words_by_space(buf)
