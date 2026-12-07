@@ -872,6 +872,23 @@ impl<'a> Editor<'a> {
         res
     }
 
+    /// The column j and k keep stays after an undo group that changed
+    /// nothing.
+    pub(crate) fn keep_column(&mut self) {
+        let len = cur_buf!(self).num_actions();
+        if let Some((at, col, _)) = self.vertical_col
+            && at == self.cursor.curr_grapheme()
+        {
+            self.vertical_col = Some((at, col, len));
+        }
+    }
+
+    /// Moving up or down starts from the cursor's column (not the column of
+    /// the moves before).
+    pub(crate) fn forget_column(&mut self) {
+        self.vertical_col = None;
+    }
+
     /// Moving up or down goes to the end of the lines (until the cursor is
     /// moved some other way), vi's `$`.
     pub fn keep_end_of_line(&mut self) {

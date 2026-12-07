@@ -4,9 +4,9 @@
 //! `cargo test --lib vi_matches_nvim -- --ignored --nocapture`
 //! (`VIM_CASES`, `VIM_SEED` and `VIM_SHOW` change the number of cases, the
 //! seed and how many differences are shown, `VIM_CASE` runs one case, see
-//! below).  The known differences are left out (see `known_difference`), a
-//! few Neovim quirks vim does not have can still show up with other seeds
-//! (a c that changed nothing at the end of the buffer empties the register).
+//! below).  The known differences are left out (see `known_difference`).
+//! Neovim empties the register when a c changes nothing (vim does not), the
+//! register is put back then.
 use crate::{Buffer, Completer, DefaultEditorRules, Editor, History, KeyMap, Prompt, keymap};
 use sl_console::event::{Key, KeyCode, KeyMod};
 use std::collections::BTreeMap;
@@ -143,7 +143,7 @@ fn gen_cmd(rng: &mut Rng) -> String {
             let m = rng.pick(&[
                 "h", "l", "j", "k", "w", "b", "e", "W", "B", "E", "0", "^", "$", ";", ",",
             ]);
-            let c = if matches!(m, "h" | "l" | "w" | "b" | "e") {
+            let c = if matches!(m, "h" | "l" | "w" | "b" | "e" | "j" | "k") {
                 count(rng)
             } else {
                 String::new()
@@ -306,7 +306,10 @@ for ci, c in ipairs(cases) do
       k = cmd .. check
     end
     vim.v.errmsg = ''
+    local reg, regtype = vim.fn.getreg('"'), vim.fn.getregtype('"')
     pcall(vim.api.nvim_feedkeys, k, 'xt', false)
+    -- A c that changed nothing empties the register in Neovim (not vim).
+    if vim.fn.getreg('"') == '' and reg ~= '' then vim.fn.setreg('"', reg, regtype) end
     -- A put from an empty register fails (liner does nothing), the case
     -- ends here.
     if vim.v.errmsg:find('E353') then break end
@@ -349,7 +352,7 @@ vim.cmd('qa!')
     res
 }
 
-/// Known differences (left out): a count on C, D, dd and cc (also by .
+/// Known differences (left out): a count on C, D, J, dd and cc (also by .
 /// repeating them), the cursor after undo and redo (vim puts it where it was
 /// before the change), undo after an operator that did nothing (Neovim), iw
 /// and aw on an empty line, with a count and aw on whitespace at the end of a
@@ -380,12 +383,12 @@ fn known_difference(
     });
     let repeated = |n: &str| {
         let n = n.trim_start_matches(|c: char| c.is_ascii_digit());
-        ["C", "D", "dd", "cc", "d$", "c$"]
+        ["C", "D", "dd", "cc", "d$", "c$", "J"]
             .iter()
             .any(|c| n.starts_with(c))
     };
-    if counted && (repeated(name) || (name == "." && last.is_some_and(|j| repeated(&case.cmds[j]))))
-    {
+    // (. may repeat one that changed nothing, D on an empty line)
+    if counted && (repeated(name) || (name == "." && case.cmds[..i].iter().any(|c| repeated(c)))) {
         return true;
     }
     let lines: Vec<&str> = before.text.split('\n').collect();
@@ -430,7 +433,7 @@ fn start_state(case: &Case) -> State {
 }
 
 fn show(s: &str) -> String {
-    s.replace(TEXT, "")
+    s.replace(TEXT, "<T>")
         .replace(ESC, "<Esc>")
         .replace(REDO, "<C-r>")
         .replace(NL, "<CR>")
@@ -451,11 +454,13 @@ fn vi_matches_nvim() {
     };
     let mut rng = Rng(env("VIM_SEED", 1));
     let cases: Vec<Case> = match std::env::var("VIM_CASE") {
-        // One case: text|row|col|cmd|cmd... (\n, <Esc>, <CR>, <C-r>)
+        // One case: text|row|col|cmd|cmd... (\n, <Esc>, <CR>, <C-r>, <T> the
+        // start of the text a change types)
         Ok(one) => {
             let f: Vec<&str> = one.split('|').collect();
             let unshow = |s: &str| {
-                s.replace("<Esc>", &ESC.to_string())
+                s.replace("<T>", &TEXT.to_string())
+                    .replace("<Esc>", &ESC.to_string())
                     .replace("<CR>", &NL.to_string())
                     .replace("<C-r>", &REDO.to_string())
             };
@@ -520,7 +525,7 @@ fn vi_matches_nvim() {
             {
                 continue;
             }
-            let key: String = show(cmd)
+            let key: String = show(&cmd.replace(TEXT, ""))
                 .trim_start_matches(|c: char| c.is_ascii_digit())
                 .chars()
                 .take(2)

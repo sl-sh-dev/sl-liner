@@ -435,6 +435,9 @@ pub struct Vi {
     aborted: bool,
     // The operator is on a text object (not a motion).
     text_object: bool,
+    // A delete of lines removed all of them (an empty buffer, not one empty
+    // line): deleting lines does nothing then (vim).
+    no_lines: bool,
     // The text of a whole line yanked or deleted (yy, dd), paste puts it on a
     // line of its own while it is still in the register.
     linewise_register: Option<String>,
@@ -464,6 +467,7 @@ impl Default for Vi {
             replaying: false,
             linewise_register: None,
             aborted: false,
+            no_lines: false,
             text_object: false,
             keyword_rule: Box::new(DefaultViKeywordRule::new()),
             normal_prompt_prefix: None,
@@ -609,20 +613,26 @@ impl Vi {
                 Inclusive => (start_pos.max(cursor) + 1).min(len),
             };
             let change = self.mode() == Insert;
+            let delete = matches!(last_mode, Delete(_)) && !change;
             let (lo, hi, linewise) = if self.text_object {
-                (lo, hi, None)
+                // (only the delete of lines rule)
+                self.operator_range(ed, lo, hi, Inclusive, hi.saturating_sub(1), delete)
             } else {
-                let delete = matches!(last_mode, Delete(_)) && !change;
                 self.operator_range(ed, lo, hi, move_type, start_pos.max(cursor), delete)
             };
             ed.move_cursor_to(lo)?;
             if let Some(last) = linewise {
                 self.linewise_op(ed, lo, last, last_mode, change)?;
             } else {
-                // not lines (dd, cc and yy set it)
-                self.linewise_register = None;
+                // not lines (dd, cc and yy set it), nothing does not change
+                // the register
+                if hi > lo {
+                    self.linewise_register = None;
+                }
                 if let Yank(_) = last_mode {
-                    ed.yank_until(hi)?;
+                    if hi > lo {
+                        ed.yank_until(hi)?;
+                    }
                 } else if hi > lo {
                     // (deleting nothing would be a change for undo)
                     ed.delete_until(hi)?;
@@ -696,6 +706,11 @@ impl Vi {
         mode: Mode,
         change: bool,
     ) -> io::Result<()> {
+        let len = ed.current_buffer().num_graphemes();
+        if len == 0 && self.no_lines && !matches!(mode, Mode::Yank(_)) {
+            // nothing to delete (not a change for undo or the register)
+            return Ok(());
+        }
         let start = ed.line_start_of(lo);
         let end = ed.line_end_of(last);
         ed.move_cursor_to(start)?;
@@ -706,9 +721,19 @@ impl Vi {
         }
         if change {
             // keep the (now empty) line
-            return ed.delete_until_keep_register(end);
+            if end > start {
+                ed.delete_until_keep_register(end)?;
+            }
+            return Ok(());
         }
-        let len = ed.current_buffer().num_graphemes();
+        if start == 0 && end == len {
+            // all the lines
+            self.no_lines = true;
+            if len == 0 {
+                // (no change for undo)
+                return Ok(());
+            }
+        }
         if end < len {
             ed.delete_until_keep_register(end + 1)?;
         } else if start > 0 {
@@ -749,6 +774,8 @@ impl Vi {
         // An aborted c (Insert under the Delete) ends its undo group.
         if self.mode_stack.0.contains(&Mode::Insert) {
             ed.current_buffer_mut().end_undo_group();
+            // (the column j and k keep is the same)
+            ed.keep_column();
         }
         self.aborted = true;
         self.mode_stack.clear();
@@ -892,6 +919,8 @@ impl Vi {
     }
 
     fn repeat<'a>(&mut self, ed: &mut Editor<'a>) -> io::Result<()> {
+        // the count replaces the count of the change (if it did something)
+        let (last_count, text) = (self.last_count, ed.current_buffer().to_string());
         self.last_count = self.count;
         let keys = mem::take(&mut self.last_command);
         let was_replaying = mem::replace(&mut self.replaying, true);
@@ -900,6 +929,9 @@ impl Vi {
 
         // restore the last command
         self.last_command = keys;
+        if ed.current_buffer().to_string() == text {
+            self.last_count = last_count;
+        }
 
         res
     }
@@ -1187,7 +1219,12 @@ impl Vi {
                         self.count = 0;
                         self.last_count = 0;
 
-                        ed.delete_to_end_of_line()
+                        // (deleting nothing would be a change for undo)
+                        if ed.cursor() < ed.line_end() {
+                            self.linewise_register = None;
+                            ed.delete_to_end_of_line()?;
+                        }
+                        Ok(())
                     }
                     KeyCode::Char('C') => {
                         // an insert (repeated with the text typed)
@@ -1221,11 +1258,36 @@ impl Vi {
                         self.pop_mode_after_movement(Exclusive, ed)
                     }
                     KeyCode::Char('k') | KeyCode::Up => {
-                        ed.move_up()?;
+                        // with a count as many lines as there are (not on
+                        // to the history)
+                        let lines = ed
+                            .current_buffer()
+                            .range(0, ed.line_start())
+                            .matches('\n')
+                            .count();
+                        for _ in 0..if self.count > 1 {
+                            (self.count as usize).min(lines)
+                        } else {
+                            1
+                        } {
+                            ed.move_up()?;
+                        }
                         self.pop_mode_after_movement(Exclusive, ed)
                     }
                     KeyCode::Char('j') | KeyCode::Down => {
-                        ed.move_down()?;
+                        let len = ed.current_buffer().num_graphemes();
+                        let lines = ed
+                            .current_buffer()
+                            .range(ed.line_end(), len)
+                            .matches('\n')
+                            .count();
+                        for _ in 0..if self.count > 1 {
+                            (self.count as usize).min(lines)
+                        } else {
+                            1
+                        } {
+                            ed.move_down()?;
+                        }
                         self.pop_mode_after_movement(Exclusive, ed)
                     }
                     KeyCode::Char('t') => self.set_mode(Mode::MoveToChar(RightUntil), ed),
@@ -1322,6 +1384,7 @@ impl Vi {
 
                         let pos = ed.cursor() + self.move_count_right(ed);
                         if pos > ed.cursor() {
+                            self.linewise_register = None;
                             ed.delete_until(pos)?;
                         }
                         self.count = 0;
@@ -1382,11 +1445,12 @@ impl Vi {
                         if lines && added > 0 {
                             // text of more than one line: the cursor at its
                             // start (vim)
-                            let start = if after {
-                                ed.cursor() + 1 - added
-                            } else {
-                                before
-                            };
+                            let start =
+                                if after && ed.line_start_of(before) < ed.line_end_of(before) {
+                                    before + 1
+                                } else {
+                                    before
+                                };
                             ed.move_cursor_to(start)?;
                         }
                         Ok(())
@@ -1426,6 +1490,9 @@ impl Vi {
                         ed.move_cursor_left(1)?;
                     }
                     ed.current_buffer_mut().end_undo_group();
+                } else {
+                    // (not a command that changes the column j and k keep)
+                    self.aborted = true;
                 }
                 self.pop_mode(ed)?;
             }
@@ -1582,6 +1649,8 @@ impl Vi {
 
         let count = self.move_count();
         self.count = 0;
+        // ; and , after t or T skip a char right next to the cursor (vim)
+        let skip = usize::from(matches!(movement, Repeat | ReverseRepeat) && count == 1);
 
         let (key_code, movement) = match (key, movement, self.last_char_movement) {
             // repeat the last movement
@@ -1622,7 +1691,7 @@ impl Vi {
                 match movement {
                     RightUntil => {
                         move_type = Inclusive;
-                        match find_char(ed.current_buffer(), ed.cursor() + 1, c, count)
+                        match find_char(ed.current_buffer(), ed.cursor() + 1 + skip, c, count)
                             .filter(|i| *i < ed.line_end())
                         {
                             Some(i) => {
@@ -1664,8 +1733,13 @@ impl Vi {
                     }
                     LeftUntil => {
                         move_type = Exclusive;
-                        match find_char_rev(ed.current_buffer(), ed.cursor(), c, count)
-                            .filter(|i| *i >= ed.line_start())
+                        match find_char_rev(
+                            ed.current_buffer(),
+                            ed.cursor().saturating_sub(skip),
+                            c,
+                            count,
+                        )
+                        .filter(|i| *i >= ed.line_start())
                         {
                             Some(i) => ed.move_cursor_to(i + 1),
                             // not on the line, a pending command is aborted
@@ -1816,7 +1890,11 @@ impl Vi {
                 behind = find_char_rev(buf, start, beg, count);
                 ahead = find_char(buf, start, end, count);
             }
-            if beg != end && behind.is_none() && ahead.is_none() && !curr_char.eq(&beg.to_string())
+            if count == 1
+                && beg != end
+                && behind.is_none()
+                && ahead.is_none()
+                && !curr_char.eq(&beg.to_string())
             {
                 // not in one (no unmatched open or close), the next
                 // one after the cursor (vim)
@@ -2171,7 +2249,31 @@ impl KeyMap for Vi {
     }
 
     fn handle_key_core<'a>(&mut self, key: Key, ed: &mut Editor<'a>) -> io::Result<()> {
-        match self.mode() {
+        // j and k keep the column (also with a count, after h or l that did not
+        // move and after a command that failed, f with a char that is not
+        // there), any other command starts from the cursor's (vim), $ from
+        // the end of the line
+        let normal = self.mode() == Mode::Normal;
+        let sideways = normal
+            && matches!(
+                key.code,
+                KeyCode::Char('h' | 'l' | ' ')
+                    | KeyCode::Left
+                    | KeyCode::Right
+                    | KeyCode::Backspace
+            );
+        let vertical = key.mods.is_none()
+            && (sideways
+                || matches!(
+                    key.code,
+                    KeyCode::Char('j' | 'k' | '1'..='9') | KeyCode::Up | KeyCode::Down
+                )
+                || (normal && key.code == KeyCode::Char('$')));
+        self.aborted = false;
+        if ed.current_buffer().num_graphemes() > 0 {
+            self.no_lines = false;
+        }
+        let res = match self.mode() {
             Mode::Normal => self.handle_key_normal(key, ed),
             Mode::Insert => self.handle_key_insert(key, ed),
             Mode::Replace => self.handle_key_replace(key, ed),
@@ -2180,7 +2282,12 @@ impl KeyMap for Vi {
             Mode::G => self.handle_key_g(key, ed),
             Mode::TextObject(prev) => self.handle_key_text_object(key, prev, ed),
             Mode::Tilde => unreachable!(),
+        };
+        let pending = !matches!(self.mode(), Mode::Normal | Mode::Insert);
+        if !vertical && !pending && !self.aborted {
+            ed.forget_column();
         }
+        res
     }
 
     fn init<'a>(&mut self, ed: &mut Editor<'a>) {

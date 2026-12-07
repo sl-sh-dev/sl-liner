@@ -1837,4 +1837,119 @@ mod vim_diff {
         vt(&mut m, &mut ed, "wb");
         assert_eq!(ed.cursor(), 3);
     }
+
+    #[test]
+    fn failed_count_keeps_count() {
+        // 3. did nothing (not 3 chars), . after it is rx again
+        vi_normal!(ed, m, "abcd", 3);
+        vt(&mut m, &mut ed, "rx3.");
+        assert_eq!(ed.current_buffer().to_string(), "abcx");
+        vt(&mut m, &mut ed, "h.");
+        assert_eq!(ed.current_buffer().to_string(), "abxx");
+    }
+
+    #[test]
+    fn nothing_deleted() {
+        // keeps the line of yy
+        vi_normal!(ed, m, "ab\ncd", 0);
+        vt(&mut m, &mut ed, "yyj0c0z\x1BP");
+        assert_eq!(ed.current_buffer().to_string(), "ab\nab\nzcd");
+        // D at the end of a line and dd on an empty buffer are not changes
+        // for undo
+        vi_normal!(ed, m, "ab\n\n", 0);
+        vt(&mut m, &mut ed, "xjDu");
+        assert_eq!(ed.current_buffer().to_string(), "ab\n\n");
+        vi_normal!(ed, m, "a", 0);
+        vt(&mut m, &mut ed, "dddd.u");
+        assert_eq!(ed.current_buffer().to_string(), "a");
+    }
+
+    #[test]
+    fn more_puts_and_blocks() {
+        // the text of lines put at the end of a line: the cursor at its start
+        vi_normal!(ed, m, "  x.x\n abc\n", 9);
+        vt(&mut m, &mut ed, "yEp");
+        assert_eq!(state(&ed), ("  x.x\n abcc\n\n".into(), 10));
+        // a( over lines from the indent deletes the lines
+        vi_normal!(ed, m, " (a\nb)\ncd", 2);
+        vt(&mut m, &mut ed, "da(");
+        assert_eq!(ed.current_buffer().to_string(), "cd");
+        // with a count, not the next one
+        vi_normal!(ed, m, "(ab) (cd)", 4);
+        vt(&mut m, &mut ed, "d2a(");
+        assert_eq!(ed.current_buffer().to_string(), "(ab) (cd)");
+    }
+
+    #[test]
+    fn column_reset_by_other_commands() {
+        // a yank or an operator that failed start j/k from the cursor's
+        // column (an l that did not move does not)
+        vi_normal!(ed, m, "ab\nabc d\nabcdefgh", 0);
+        vt(&mut m, &mut ed, "$yyj");
+        assert_eq!(ed.cursor(), 4);
+        vi_normal!(ed, m, "abcdef\nab\nabcdef", 4);
+        vt(&mut m, &mut ed, "jlj");
+        assert_eq!(ed.cursor(), 14);
+        vi_normal!(ed, m, "a\nabcd", 5);
+        vt(&mut m, &mut ed, "kdhj");
+        assert_eq!(ed.cursor(), 2);
+        // a count keeps it
+        vi_normal!(ed, m, "abcd\n\n\nabcd", 3);
+        vt(&mut m, &mut ed, "j2j");
+        assert_eq!(ed.cursor(), 10);
+        // as many lines as there are
+        vt(&mut m, &mut ed, "9k");
+        assert_eq!(ed.cursor(), 3);
+    }
+
+    #[test]
+    fn semicolon_after_t() {
+        // ; after t does not stay before the same char
+        vi_normal!(ed, m, "a,b,c,d", 0);
+        vt(&mut m, &mut ed, "t,");
+        assert_eq!(ed.cursor(), 0);
+        vt(&mut m, &mut ed, ";");
+        assert_eq!(ed.cursor(), 2);
+        vt(&mut m, &mut ed, ",");
+        assert_eq!(ed.cursor(), 2);
+        vt(&mut m, &mut ed, "$T,;");
+        assert_eq!(ed.cursor(), 4);
+    }
+
+    #[test]
+    fn failed_count_of_change() {
+        // c3f  did nothing (an aborted c), . after it is cf  again
+        vi_normal!(ed, m, "a b c", 0);
+        vt(&mut m, &mut ed, "cf x\x1B3.");
+        assert_eq!(ed.current_buffer().to_string(), "xb c");
+        vt(&mut m, &mut ed, ".");
+        assert_eq!(ed.current_buffer().to_string(), "xc");
+    }
+
+    #[test]
+    fn register_of_lines_replaced() {
+        // x after yy of the same text puts chars, not a line
+        vi_normal!(ed, m, "y\nab", 0);
+        vt(&mut m, &mut ed, "yyxjP");
+        assert_eq!(ed.current_buffer().to_string(), "\nyab");
+        // dd on an empty buffer keeps the lines
+        vi_normal!(ed, m, "ab", 0);
+        vt(&mut m, &mut ed, "dddd");
+        vt(&mut m, &mut ed, "P");
+        assert_eq!(ed.current_buffer().to_string(), "ab\n");
+        // but one empty line is a line (yanked)
+        vi_normal!(ed, m, "", 0);
+        vt(&mut m, &mut ed, "ddP");
+        assert_eq!(ed.current_buffer().to_string(), "\n");
+        vi_normal!(ed, m, "ab\n", 0);
+        vt(&mut m, &mut ed, "dd.p");
+        assert_eq!(ed.current_buffer().to_string(), "\n");
+        // a c or r that failed keeps the column of $
+        vi_normal!(ed, m, "\nabcd", 0);
+        vt(&mut m, &mut ed, "$ct.j");
+        assert_eq!(ed.cursor(), 4);
+        vi_normal!(ed, m, "\nabcd", 0);
+        vt(&mut m, &mut ed, "$ryj");
+        assert_eq!(ed.cursor(), 4);
+    }
 }

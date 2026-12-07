@@ -217,12 +217,20 @@ Commands now work on the line the cursor is on in a buffer with newlines
     lines (an empty line is a word), and `b` for an operator at the start of
     the buffer aborts it.
   - `j`/`k` keep the column across shorter lines (and after `$`, the end of
-    the lines), also Up and Down in emacs mode.
+    the lines) until another command, also Up and Down in emacs mode, and
+    a count on them moved one line.
+  - `;` after `t` stayed in front of the same char.
+  - `x` or `D` after `yy` of the same text put a line, a yank that did
+    nothing replaced the register, and `dd` after all the lines were
+    deleted replaced it (one empty line is still a line, as in vim).
   - `^` on a blank line went past its last char, `p` on an empty line put
     the text on the next line, a put of text with newlines leaves the
     cursor at its start, the line of `dd` was lost from the register after
-    an operator that failed, and `x` with nothing to delete was a change
-    for undo.
+    an operator that failed or deleted nothing, and `x`, `D` or `dd` with
+    nothing to delete was a change for undo.
+  - `.` with a count that did nothing (`3.` with too few chars) replaced the
+    count of the change, `d2a(` used the next block, and `da(` over lines
+    from the indent did not delete the lines.
 
 ### History file format
 
