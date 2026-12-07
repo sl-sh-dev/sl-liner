@@ -223,6 +223,20 @@ Commands now work on the line the cursor is on in a buffer with newlines
   - `x` or `D` after `yy` of the same text put a line, a yank that did
     nothing replaced the register, and `dd` after all the lines were
     deleted replaced it (one empty line is still a line, as in vim).
+  - Word motions and objects use vim's word classes: CJK ideographs,
+    hiragana, katakana, hangul and emoji are words of their own, and a char
+    with combining marks is a keyword char (`ViKeywordRule`'s default
+    and `AlphanumericAndVariableKeywordRule` look at the first char of
+    the grapheme).
+  - Tab after `f`, `t`, `F`, `T` or `r` is the tab char (it started
+    completion).
+  - The column Up and Down keep (vi `j`/`k` and insert mode, emacs) was
+    lost in vi insert mode and with a count with `0` (`10j`), kept after
+    `h`/`l` (emacs Left/Right) that moved and back or a text object that
+    failed, and could be used in another history entry.
+  - `.` with a count of a change that left the same text, and `dd` on a
+    new line after all the lines of the one before were deleted, did not
+    work as in vim.
   - `^` on a blank line went past its last char, `p` on an empty line put
     the text on the next line, a put of text with newlines leaves the
     cursor at its start, the line of `dd` was lost from the register after
@@ -276,10 +290,11 @@ as several entries, as before).  Existing history files are read as before.
 - The example no longer needs `regex`, its vi mode shows the `jk` esc sequence.
 - GitHub Actions now runs fmt, clippy, docs, an MSRV check and tests on Linux,
   macOS and Windows.
-- Many more tests (about 470, up from 258), including the input loop of
+- Many more tests (about 480, up from 258), including the input loop of
   `Context` (scripted keys, pastes and timeouts), and a differential test
   of the vi keymap against Neovim (random commands on random multi-line
-  buffers, `cargo test --lib vi_matches_nvim -- --ignored`, needs `nvim`).
+  buffers with non-ASCII text and tabs, `cargo test --lib vi_matches_nvim
+  -- --ignored`, needs `nvim`).
 
 ## 0.7.0 and earlier
 

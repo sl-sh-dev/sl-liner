@@ -148,6 +148,14 @@ impl KeyMap for Emacs {
             (KeyCode::Char('.'), Some(KeyMod::Alt)) => {}
             _ => self.last_arg_fetch = None,
         }
+        // Up and Down keep the column (across shorter lines), any other key
+        // starts from the cursor's
+        if !matches!(
+            (key.code, key.mods),
+            (KeyCode::Up | KeyCode::Down, None) | (KeyCode::Char('p' | 'n'), Some(KeyMod::Ctrl))
+        ) {
+            ed.forget_column();
+        }
 
         match (key.code, key.mods) {
             // Alt-Backspace (Alt-Ctrl-H on terminals where Backspace sends ^H).

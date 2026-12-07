@@ -160,10 +160,13 @@ impl Buffer {
         self.undone_actions.clear();
     }
 
-    /// The number of recorded changes (changes when the buffer is changed,
-    /// undone or redone).
+    /// The number of recorded edits (changes when the text is changed,
+    /// undone or redone, not with undo groups or edits of nothing).
     pub(crate) fn num_actions(&self) -> usize {
-        self.actions.len()
+        self.actions
+            .iter()
+            .filter(|(a, _)| matches!(a, Action::Insert { .. } | Action::Remove { .. }))
+            .count()
     }
 
     pub fn start_undo_group(&mut self) {

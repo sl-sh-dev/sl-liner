@@ -1952,4 +1952,111 @@ mod vim_diff {
         vt(&mut m, &mut ed, "$ryj");
         assert_eq!(ed.cursor(), 4);
     }
+
+    #[test]
+    fn unicode_words() {
+        // a combining mark is part of its char's word
+        vi_normal!(ed, m, "e\u{301}a b", 1);
+        vt(&mut m, &mut ed, "ciwx\x1B");
+        assert_eq!(ed.current_buffer().to_string(), "x b");
+        // CJK ideographs, kana and emoji are words of their own (vim)
+        vi_normal!(ed, m, "z日本ü か😀😀.", 0);
+        vt(&mut m, &mut ed, "w");
+        assert_eq!(ed.cursor(), 1);
+        vt(&mut m, &mut ed, "w");
+        assert_eq!(ed.cursor(), 3);
+        vt(&mut m, &mut ed, "e");
+        assert_eq!(ed.cursor(), 5);
+        vt(&mut m, &mut ed, "w");
+        assert_eq!(ed.cursor(), 6);
+        vt(&mut m, &mut ed, "w");
+        assert_eq!(ed.cursor(), 8);
+        vt(&mut m, &mut ed, "b");
+        assert_eq!(ed.cursor(), 6);
+        vt(&mut m, &mut ed, "b");
+        assert_eq!(ed.cursor(), 5);
+        // a WORD is all of it
+        vt(&mut m, &mut ed, "0W");
+        assert_eq!(ed.cursor(), 5);
+    }
+
+    #[test]
+    fn tab_in_pending_command() {
+        // Tab after f, t or r is the char (not completion)
+        vi_normal!(ed, m, "a\tb\tc", 0);
+        vt(&mut m, &mut ed, "2f\t");
+        assert_eq!(ed.cursor(), 3);
+        vt(&mut m, &mut ed, "0dt\t");
+        assert_eq!(ed.current_buffer().to_string(), "\tb\tc");
+        vt(&mut m, &mut ed, "lr\t");
+        assert_eq!(ed.current_buffer().to_string(), "\t\t\tc");
+    }
+
+    #[test]
+    fn column_review() {
+        // Up and Down in insert mode keep the column
+        vi_normal!(ed, m, "abcdefghij\nab\nabcdefghij", 0);
+        vt(&mut m, &mut ed, "GA");
+        keys(&mut m, &mut ed, &[key(KeyCode::Up), key(KeyCode::Up)]);
+        assert_eq!(ed.cursor(), 10);
+        // a count with 0
+        vi_normal!(ed, m, "abcdefghij\nab\nabcdefghij\nab\nabcdefghij", 9);
+        vt(&mut m, &mut ed, "j10j");
+        assert_eq!(ed.cursor(), 37);
+        // h and l that moved (and back) start from the cursor's column
+        vi_normal!(ed, m, "abcdefghij\nab\nabcdefghij", 22);
+        vt(&mut m, &mut ed, "khlk");
+        assert_eq!(ed.cursor(), 1);
+        // a text object that failed too (not a motion that failed)
+        vi_normal!(ed, m, "a \u{e9}\n ", 2);
+        vt(&mut m, &mut ed, "jda(k");
+        assert_eq!(ed.cursor(), 0);
+    }
+
+    #[test]
+    fn column_not_from_another_entry() {
+        // the column of the other history entry is not used
+        editor!(ed, ["abcd\ne", "abcdefgh\nxyzuvw"]);
+        let mut m = keymap::Vi::new();
+        m.init(&mut ed);
+        keys(&mut m, &mut ed, &[esc()]);
+        vt(&mut m, &mut ed, "kkkk");
+        assert_eq!(state(&ed), ("abcd\ne".into(), 0));
+        editor!(ed2, ["abc\nde", "abcdefgh\nxyzuvw"]);
+        let mut e = keymap::Emacs::new();
+        keys(&mut e, &mut ed2, &[key(KeyCode::Up); 4]);
+        assert_eq!(state(&ed2), ("abc\nde".into(), 2));
+        // emacs: Left and Right start from the cursor's column
+        editor!(ed3, NO_HISTORY);
+        ed3.insert_str_after_cursor("abcdefghij\nab\nabcdefghij")
+            .unwrap();
+        let ks = [KeyCode::Up, KeyCode::Left, KeyCode::Right, KeyCode::Up];
+        keys(&mut e, &mut ed3, &ks.map(key));
+        assert_eq!(ed3.cursor(), 2);
+    }
+
+    #[test]
+    fn state_of_the_line_before() {
+        // all the lines deleted in one line, the next starts with one empty
+        // line (dd yanks it)
+        let mut m = keymap::Vi::new();
+        {
+            editor!(ed, NO_HISTORY);
+            m.init(&mut ed);
+            vt(&mut m, &mut ed, "abc\x1Bdd");
+            assert_eq!(ed.current_buffer().to_string(), "");
+        }
+        editor!(ed, NO_HISTORY);
+        m.init(&mut ed);
+        vt(&mut m, &mut ed, "\x1Bddp");
+        assert_eq!(ed.current_buffer().to_string(), "\n");
+    }
+
+    #[test]
+    fn count_of_change_to_the_same_text() {
+        // 5. did change (to the same text), . is 5rb
+        vi_normal!(ed, m, "bbbbbbbbaaaaaa", 0);
+        vt(&mut m, &mut ed, "2rb5.3l.");
+        assert_eq!(ed.current_buffer().to_string(), "bbbbbbbbbbbbba");
+    }
 }

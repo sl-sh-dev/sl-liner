@@ -11,21 +11,10 @@ use crate::{Completer, util};
 
 pub trait ViKeywordRule {
     /// All alphanumeric characters and _ are considered valid for keywords in vi by default.
+    /// The str is a grapheme, its first char decides (combining marks after
+    /// it do not change it).
     fn is_vi_keyword(&self, str: &str) -> bool {
-        let mut ret = false;
-        if str == "_" {
-            ret = true
-        } else if !str.trim().is_empty() {
-            for c in str.chars() {
-                if c.is_alphanumeric() {
-                    ret = true;
-                } else {
-                    ret = false;
-                    break;
-                }
-            }
-        }
-        ret
+        str == "_" || str.chars().next().is_some_and(char::is_alphanumeric)
     }
 }
 
@@ -51,20 +40,8 @@ pub struct AlphanumericAndVariableKeywordRule<'a> {
 
 impl ViKeywordRule for AlphanumericAndVariableKeywordRule<'_> {
     fn is_vi_keyword(&self, str: &str) -> bool {
-        let mut ret = false;
-        if self.treat_as_keyword.contains(&str) {
-            ret = true
-        } else if !str.trim().is_empty() {
-            for c in str.chars() {
-                if c.is_alphanumeric() {
-                    ret = true;
-                } else {
-                    ret = false;
-                    break;
-                }
-            }
-        }
-        ret
+        self.treat_as_keyword.contains(&str)
+            || str.chars().next().is_some_and(char::is_alphanumeric)
     }
 }
 
@@ -774,8 +751,6 @@ impl Vi {
         // An aborted c (Insert under the Delete) ends its undo group.
         if self.mode_stack.0.contains(&Mode::Insert) {
             ed.current_buffer_mut().end_undo_group();
-            // (the column j and k keep is the same)
-            ed.keep_column();
         }
         self.aborted = true;
         self.mode_stack.clear();
@@ -920,7 +895,7 @@ impl Vi {
 
     fn repeat<'a>(&mut self, ed: &mut Editor<'a>) -> io::Result<()> {
         // the count replaces the count of the change (if it did something)
-        let (last_count, text) = (self.last_count, ed.current_buffer().to_string());
+        let (last_count, edits) = (self.last_count, ed.current_buffer().num_actions());
         self.last_count = self.count;
         let keys = mem::take(&mut self.last_command);
         let was_replaying = mem::replace(&mut self.replaying, true);
@@ -929,7 +904,7 @@ impl Vi {
 
         // restore the last command
         self.last_command = keys;
-        if ed.current_buffer().to_string() == text {
+        if ed.current_buffer().num_actions() == edits {
             self.last_count = last_count;
         }
 
@@ -1074,17 +1049,17 @@ impl Vi {
                 self.count = 0;
                 self.movement_reset = true;
                 ed.current_buffer_mut().end_undo_group();
-                ed.move_up()?;
+                let res = ed.move_up();
                 ed.current_buffer_mut().start_undo_group();
-                Ok(())
+                res
             }
             (KeyCode::Down, None) => {
                 self.count = 0;
                 self.movement_reset = true;
                 ed.current_buffer_mut().end_undo_group();
-                ed.move_down()?;
+                let res = ed.move_down();
                 ed.current_buffer_mut().start_undo_group();
-                Ok(())
+                res
             }
             _ => self.handle_key_common(key, ed),
         }
@@ -1478,18 +1453,21 @@ impl Vi {
                     ed.current_buffer_mut().start_undo_group();
                     // The replaced chars do not go into the register (vim).
                     let n = self.move_count_right(ed);
-                    ed.delete_until_keep_register(ed.cursor() + n)?;
-                    if c == '\n' {
-                        // with one line break, the cursor at the start of the
-                        // new line (vim)
-                        ed.insert_after_cursor(c)?;
-                    } else {
-                        for _ in 0..n {
-                            ed.insert_after_cursor(c)?;
+                    let res = (|| {
+                        ed.delete_until_keep_register(ed.cursor() + n)?;
+                        if c == '\n' {
+                            // with one line break, the cursor at the start of
+                            // the new line (vim)
+                            ed.insert_after_cursor(c)
+                        } else {
+                            for _ in 0..n {
+                                ed.insert_after_cursor(c)?;
+                            }
+                            ed.move_cursor_left(1)
                         }
-                        ed.move_cursor_left(1)?;
-                    }
+                    })();
                     ed.current_buffer_mut().end_undo_group();
+                    res?;
                 } else {
                     // (not a command that changes the column j and k keep)
                     self.aborted = true;
@@ -1936,16 +1914,36 @@ impl Vi {
         }
     }
 
-    /// The class of a grapheme for word motions and objects: 0 whitespace, 1
-    /// a keyword char, 2 other.
-    fn word_class(&self, s: &str) -> u8 {
+    /// The class of a grapheme for word motions and objects (a word is a run
+    /// of one class, vim): 0 whitespace, 1 other (punctuation), 2 a keyword
+    /// char, 3 an emoji, and keyword chars of CJK ideographs, hiragana,
+    /// katakana and hangul each a class of their own.  For WORDs (big) 1 for
+    /// all but whitespace.
+    fn char_class(&self, s: &str, big: bool) -> u32 {
+        let Some(c) = s.chars().next() else {
+            return 0;
+        };
         if s.trim().is_empty() {
             0
-        } else if self.keyword_rule.is_vi_keyword(s) {
+        } else if big {
             1
+        } else if self.keyword_rule.is_vi_keyword(s) {
+            match c as u32 {
+                0x3040..=0x309F => 0x3040,
+                0x30A0..=0x30FF => 0x30A0,
+                0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF | 0x20000..=0x2FFFF => 0x4E00,
+                0xAC00..=0xD7A3 => 0xAC00,
+                _ => 2,
+            }
+        } else if matches!(c as u32, 0x2600..=0x27BF | 0x1F000..=0x1FAFF) {
+            3
         } else {
-            2
+            1
         }
+    }
+
+    fn word_class(&self, s: &str) -> u32 {
+        self.char_class(s, false)
     }
 
     /// The range of iw (inner) or aw (whole) with count on the cursor's line
@@ -2050,58 +2048,30 @@ impl Vi {
         direction: ViMoveDir,
         count: usize,
     ) -> io::Result<()> {
-        #[derive(Clone, Copy)]
-        enum State {
-            Whitespace,
-            Keyword,
-            NonKeyword,
-        }
-
+        let big = move_mode == ViMoveMode::Whitespace;
         let mut cursor = ed.cursor();
         'repeat: for _ in 0..count {
             let buf = ed.current_buffer();
-            let mut state = match buf.grapheme_after(cursor) {
+            // the class of the word the cursor is on (0 on whitespace)
+            let mut class = match buf.grapheme_after(cursor) {
                 None => break,
-                Some(str) => match str {
-                    str if str.trim().is_empty() => State::Whitespace,
-                    str if self.keyword_rule.is_vi_keyword(str) => State::Keyword,
-                    _ => State::NonKeyword,
-                },
+                Some(str) => self.char_class(str, big),
             };
 
             while direction.advance(&mut cursor, buf.num_graphemes()) {
-                let str = match buf.grapheme_after(cursor) {
-                    Some(str) => str,
-                    _ => break 'repeat,
+                let Some(str) = buf.grapheme_after(cursor) else {
+                    break 'repeat;
                 };
-
-                match state {
-                    State::Whitespace => match str {
-                        // an empty line is a word (vim)
-                        _ if is_empty_line(buf, cursor) => break,
-                        str if str.trim().is_empty() => {}
-                        _ => {
-                            break;
-                        }
-                    },
-                    State::Keyword => match str {
-                        str if str.trim().is_empty() => state = State::Whitespace,
-                        str if move_mode == ViMoveMode::Keyword
-                            && !self.keyword_rule.is_vi_keyword(str) =>
-                        {
-                            break;
-                        }
-                        _ => {}
-                    },
-                    State::NonKeyword => match str {
-                        str if str.trim().is_empty() => state = State::Whitespace,
-                        str if move_mode == ViMoveMode::Keyword
-                            && self.keyword_rule.is_vi_keyword(str) =>
-                        {
-                            break;
-                        }
-                        _ => {}
-                    },
+                let c = self.char_class(str, big);
+                if class == 0 {
+                    // the next word, an empty line is a word (vim)
+                    if c != 0 || is_empty_line(buf, cursor) {
+                        break;
+                    }
+                } else if c == 0 {
+                    class = 0;
+                } else if c != class {
+                    break;
                 }
             }
         }
@@ -2132,60 +2102,28 @@ impl Vi {
         direction: ViMoveDir,
         count: usize,
     ) -> io::Result<()> {
-        enum State {
-            Whitespace,
-            EndOnWord,
-            EndOnOther,
-            EndOnWhitespace,
-        }
-
+        let big = move_mode == ViMoveMode::Whitespace;
         let mut cursor = ed.cursor();
         'repeat: for _ in 0..count {
             let buf = ed.current_buffer();
-            let mut state = State::Whitespace;
+            // the class of the word found (0 before it, on whitespace)
+            let mut class = 0;
 
             while direction.advance(&mut cursor, buf.num_graphemes()) {
-                let str = match buf.grapheme_after(cursor) {
-                    Some(c) => c,
-                    _ => break 'repeat,
+                let Some(str) = buf.grapheme_after(cursor) else {
+                    break 'repeat;
                 };
-
-                match state {
-                    State::Whitespace => match str {
-                        // b stops on an empty line, it is a word (vim)
-                        _ if direction == ViMoveDir::Left && is_empty_line(buf, cursor) => break,
-                        // skip initial whitespace
-                        str if str.trim().is_empty() => {}
-                        // if we are in keyword mode and found a keyword, stop on word
-                        str if move_mode == ViMoveMode::Keyword
-                            && self.keyword_rule.is_vi_keyword(str) =>
-                        {
-                            state = State::EndOnWord;
-                        }
-                        // not in keyword mode, stop on whitespace
-                        _ if move_mode == ViMoveMode::Whitespace => {
-                            state = State::EndOnWhitespace;
-                        }
-                        // in keyword mode, found non-whitespace non-keyword, stop on anything
-                        _ => {
-                            state = State::EndOnOther;
-                        }
-                    },
-                    State::EndOnWord if !self.keyword_rule.is_vi_keyword(str) => {
-                        direction.go_back(&mut cursor, buf.num_graphemes());
+                let c = self.char_class(str, big);
+                if class == 0 {
+                    // b stops on an empty line, it is a word (vim)
+                    if direction == ViMoveDir::Left && is_empty_line(buf, cursor) {
                         break;
                     }
-                    State::EndOnWhitespace if str.trim().is_empty() => {
-                        direction.go_back(&mut cursor, buf.num_graphemes());
-                        break;
-                    }
-                    State::EndOnOther
-                        if str.trim().is_empty() || self.keyword_rule.is_vi_keyword(str) =>
-                    {
-                        direction.go_back(&mut cursor, buf.num_graphemes());
-                        break;
-                    }
-                    _ => {}
+                    class = c;
+                } else if c != class {
+                    // the end (start) of the word
+                    direction.go_back(&mut cursor, buf.num_graphemes());
+                    break;
                 }
             }
         }
@@ -2208,9 +2146,11 @@ impl KeyMap for Vi {
         (key == Key::new_mod(KeyCode::Char('r'), KeyMod::Ctrl)
             && self.mode() == Mode::Normal
             && !editor.is_searching())
-            // Enter while a command is pending (r, d, c, y, f...) is part
-            // of the command (r<Enter> splits the line, the others abort).
+            // Enter or Tab while a command is pending (r, d, c, y, f...) is
+            // part of the command (r<Enter> splits the line, f<Tab> finds a
+            // tab, an operator aborts), not a newline or completion.
             || ((key == Key::new(KeyCode::Char('\n'))
+                || key == Key::new(KeyCode::Char('\t'))
                 || key == Key::new_mod(KeyCode::Char('\n'), KeyMod::Alt))
                 && !matches!(self.mode(), Mode::Normal | Mode::Insert))
     }
@@ -2251,9 +2191,10 @@ impl KeyMap for Vi {
     fn handle_key_core<'a>(&mut self, key: Key, ed: &mut Editor<'a>) -> io::Result<()> {
         // j and k keep the column (also with a count, after h or l that did not
         // move and after a command that failed, f with a char that is not
-        // there), any other command starts from the cursor's (vim), $ from
-        // the end of the line
+        // there, but not a text object), any other command starts from the
+        // cursor's (vim), $ from the end of the line
         let normal = self.mode() == Mode::Normal;
+        let (cursor, text_object) = (ed.cursor(), matches!(self.mode(), Mode::TextObject(_)));
         let sideways = normal
             && matches!(
                 key.code,
@@ -2268,6 +2209,7 @@ impl KeyMap for Vi {
                     key.code,
                     KeyCode::Char('j' | 'k' | '1'..='9') | KeyCode::Up | KeyCode::Down
                 )
+                || (self.count > 0 && key.code == KeyCode::Char('0'))
                 || (normal && key.code == KeyCode::Char('$')));
         self.aborted = false;
         if ed.current_buffer().num_graphemes() > 0 {
@@ -2284,7 +2226,8 @@ impl KeyMap for Vi {
             Mode::Tilde => unreachable!(),
         };
         let pending = !matches!(self.mode(), Mode::Normal | Mode::Insert);
-        if !vertical && !pending && !self.aborted {
+        let failed = self.aborted && !text_object;
+        if (!vertical || (sideways && ed.cursor() != cursor)) && !pending && !failed {
             ed.forget_column();
         }
         res
@@ -2304,6 +2247,9 @@ impl KeyMap for Vi {
         self.movement_reset = false;
         self.last_char_movement = None;
         self.esc_sequence_start = None;
+        self.aborted = false;
+        self.text_object = false;
+        self.no_lines = false;
         // since we start in insert mode, we need to start an undo group
         ed.current_buffer_mut().start_undo_group();
         let _ = self.set_editor_mode(ed);

@@ -12,6 +12,17 @@ use sl_console::event::{Key, KeyCode, KeyMod};
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::process::Command;
+use unicode_segmentation::UnicodeSegmentation;
+
+/// Graphemes in s (liner's positions).
+fn glen(s: &str) -> usize {
+    s.graphemes(true).count()
+}
+
+/// The byte offset of grapheme i of s (Neovim's positions).
+fn gbyte(s: &str, i: usize) -> usize {
+    s.grapheme_indices(true).nth(i).map_or(s.len(), |(b, _)| b)
+}
 
 struct NoComp;
 impl Completer for NoComp {
@@ -47,6 +58,7 @@ impl Rng {
 struct Case {
     lines: Vec<String>,
     row: usize,
+    // (in graphemes)
     col: usize,
     cmds: Vec<String>,
 }
@@ -61,6 +73,8 @@ struct State {
 
 fn gen_case(rng: &mut Rng) -> Case {
     const WORDS: &[&str] = &["ab", "cd", "a", "x.y", "(ab)", "ee", "b.", "abc"];
+    // wide, combining and other non-ASCII chars, and tabs
+    const WIDE: &[&str] = &["é", "e\u{301}a", "日本", "ä.ö", "(日)", "😀", "a\tb", "\t"];
     let mut lines = Vec::new();
     for _ in 0..1 + rng.below(4) {
         let mut line = String::new();
@@ -71,7 +85,11 @@ fn gen_case(rng: &mut Rng) -> Case {
             if i > 0 {
                 line.push_str(if rng.below(5) == 0 { "  " } else { " " });
             }
-            line.push_str(rng.pick(WORDS));
+            line.push_str(if rng.below(3) == 0 {
+                rng.pick(WIDE)
+            } else {
+                rng.pick(WORDS)
+            });
         }
         if rng.below(6) == 0 {
             line.push(' ');
@@ -79,7 +97,7 @@ fn gen_case(rng: &mut Rng) -> Case {
         lines.push(line);
     }
     let row = rng.below(lines.len());
-    let col = rng.below(lines[row].len().max(1));
+    let col = rng.below(glen(&lines[row]).max(1));
     // Neovim keeps what . and ; repeat from the case before, only use them
     // after a change and a find.
     let mut cmds: Vec<String> = Vec::new();
@@ -109,13 +127,13 @@ fn is_motion(cmd: &str) -> bool {
     matches!(
         cmd,
         "h" | "l" | "j" | "k" | "w" | "b" | "e" | "W" | "B" | "E" | "0" | "^" | "$" | ";" | ","
-    ) || (cmd.len() == 2 && "ftFT".contains(&cmd[..1]))
+    ) || (cmd.chars().count() == 2 && "ftFT".contains(&cmd[..1]))
 }
 
 fn gen_text(rng: &mut Rng) -> String {
     let mut s = String::new();
     for _ in 0..1 + rng.below(3) {
-        s.push_str(rng.pick(&["x", "y", " ", "z", "x", "y"]));
+        s.push_str(rng.pick(&["x", "y", " ", "z", "x", "y", "ü", "日"]));
     }
     if rng.below(5) == 0 {
         s.push(NL);
@@ -127,7 +145,7 @@ fn gen_text(rng: &mut Rng) -> String {
 
 fn gen_cmd(rng: &mut Rng) -> String {
     let ch = |rng: &mut Rng| {
-        rng.pick(&["a", "b", ".", "(", ")", "x", " ", "c"])
+        rng.pick(&["a", "b", ".", "(", ")", "x", " ", "c", "日", "é", "\t"])
             .to_string()
     };
     let count = |rng: &mut Rng| {
@@ -211,11 +229,7 @@ fn run_liner(case: &Case) -> Vec<State> {
     vi.init(&mut ed);
     vi.handle_key(Key::new(KeyCode::Esc), &mut ed, &mut NoComp)
         .unwrap();
-    let start: usize = case.lines[..case.row]
-        .iter()
-        .map(|l| l.len() + 1)
-        .sum::<usize>()
-        + case.col;
+    let start = start_state(case).cursor;
     ed.move_cursor_to(start).unwrap();
     let mut states = Vec::new();
     for cmd in &case.cmds {
@@ -226,6 +240,7 @@ fn run_liner(case: &Case) -> Vec<State> {
                 ESC => Key::new(KeyCode::Esc),
                 REDO => Key::new_mod(KeyCode::Char('r'), KeyMod::Ctrl),
                 NL => Key::new_mod(KeyCode::Char('\n'), KeyMod::Alt),
+                // (Tab is Char('\t') from the console)
                 c => Key::new(KeyCode::Char(c)),
             };
             vi.handle_key(key, &mut ed, &mut NoComp).unwrap();
@@ -275,7 +290,7 @@ fn run_nvim(cases: &[Case]) -> Vec<Vec<State>> {
             "{{lines={{{}}}, row={}, col={}, cmds={{{}}}}},",
             lines.join(","),
             c.row + 1,
-            c.col,
+            gbyte(&c.lines[c.row], c.col),
             cmds.join(",")
         );
     }
@@ -343,16 +358,23 @@ vim.cmd('qa!')
     for line in text.lines() {
         let f: Vec<&str> = line.splitn(5, '\t').collect();
         let ci: usize = f[0].parse().unwrap();
+        let text = f[4].replace("\\n", "\n");
+        // the byte offset to graphemes
+        let byte: usize = f[2].parse().unwrap();
+        let cursor = text
+            .grapheme_indices(true)
+            .take_while(|(b, _)| *b < byte)
+            .count();
         res[ci].push(State {
-            text: f[4].replace("\\n", "\n"),
-            cursor: f[2].parse().unwrap(),
+            text,
+            cursor,
             normal: f[3] == "n",
         });
     }
     res
 }
 
-/// Known differences (left out): a count on C, D, J, dd and cc (also by .
+/// Known differences (left out): j and k on text with tabs, a count on C, D, J, dd and cc (also by .
 /// repeating them), the cursor after undo and redo (vim puts it where it was
 /// before the change), undo after an operator that did nothing (Neovim), iw
 /// and aw on an empty line, with a count and aw on whitespace at the end of a
@@ -368,6 +390,11 @@ fn known_difference(
     let name = cmd.trim_start_matches(|c: char| c.is_ascii_digit());
     let counted = name.len() < cmd.len();
     let undo = name == "u" || name == REDO.to_string();
+    if matches!(name, "j" | "k") && before.text.contains('\t') {
+        // liner shows a tab as 4 spaces (vim to the next tab stop), the
+        // column moving up and down differs
+        return true;
+    }
     if undo && (liner_text_same(case, i, vim) || vim.text == before.text) {
         // the cursor, or Neovim undid nothing: an operator that did
         // nothing (d0 at the start of a line) is a change for undo in
@@ -393,11 +420,12 @@ fn known_difference(
     }
     let lines: Vec<&str> = before.text.split('\n').collect();
     let (mut row, mut col) = (0, before.cursor);
-    while col > lines[row].len() {
-        col -= lines[row].len() + 1;
+    while col > glen(lines[row]) {
+        col -= glen(lines[row]) + 1;
         row += 1;
     }
     let line = lines[row];
+    let col = gbyte(line, col);
     // . is the command it repeats
     let name = match last {
         Some(j) if name == "." => case.cmds[j].trim_start_matches(|c: char| c.is_ascii_digit()),
@@ -425,7 +453,7 @@ fn start_state(case: &Case) -> State {
         text: case.lines.join("\n"),
         cursor: case.lines[..case.row]
             .iter()
-            .map(|l| l.len() + 1)
+            .map(|l| glen(l) + 1)
             .sum::<usize>()
             + case.col,
         normal: true,
@@ -437,6 +465,7 @@ fn show(s: &str) -> String {
         .replace(ESC, "<Esc>")
         .replace(REDO, "<C-r>")
         .replace(NL, "<CR>")
+        .replace('\t', "<Tab>")
 }
 
 #[test]
@@ -454,18 +483,19 @@ fn vi_matches_nvim() {
     };
     let mut rng = Rng(env("VIM_SEED", 1));
     let cases: Vec<Case> = match std::env::var("VIM_CASE") {
-        // One case: text|row|col|cmd|cmd... (\n, <Esc>, <CR>, <C-r>, <T> the
+        // One case: text|row|col|cmd|cmd... (\n, \t, <Esc>, <CR>, <C-r>, <Tab>, <T> the
         // start of the text a change types)
         Ok(one) => {
             let f: Vec<&str> = one.split('|').collect();
             let unshow = |s: &str| {
                 s.replace("<T>", &TEXT.to_string())
+                    .replace("<Tab>", "\t")
                     .replace("<Esc>", &ESC.to_string())
                     .replace("<CR>", &NL.to_string())
                     .replace("<C-r>", &REDO.to_string())
             };
             vec![Case {
-                lines: f[0].split("\\n").map(String::from).collect(),
+                lines: f[0].split("\\n").map(|l| l.replace("\\t", "\t")).collect(),
                 row: f[1].parse().unwrap(),
                 col: f[2].parse().unwrap(),
                 cmds: f[3..].iter().map(|c| unshow(c)).collect(),
@@ -520,7 +550,9 @@ fn vi_matches_nvim() {
             if (name == ";" || name == ",")
                 && !(0..i).any(|j| {
                     let n = case.cmds[j].trim_start_matches(|c: char| c.is_ascii_digit());
-                    n.len() == 2 && "ftFT".contains(&n[..1]) && vim[j].cursor != before(j).cursor
+                    n.chars().count() == 2
+                        && "ftFT".contains(&n[..1])
+                        && vim[j].cursor != before(j).cursor
                 })
             {
                 continue;

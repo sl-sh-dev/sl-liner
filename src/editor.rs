@@ -66,10 +66,10 @@ pub struct Editor<'a> {
 
     history_fresh: bool,
 
-    // The column moving up and down keeps (vim): the cursor and number of
-    // changes (undo actions) after the last move up or down and the column it
-    // wanted (usize::MAX the end of the line).  Used while the cursor and
-    // changes are the same.
+    // The column moving up and down keeps (vim): the cursor after the last
+    // move up or down, the column it wanted (usize::MAX the end of the line)
+    // and the number of edits.  Used while the cursor and edits are the same
+    // (in the same buffer).
     vertical_col: Option<(usize, usize, usize)>,
 
     // More input was already waiting when the current key was read (pasted
@@ -587,6 +587,7 @@ impl<'a> Editor<'a> {
             return self.display_term();
         }
         self.hist_buf_valid = false;
+        self.vertical_col = None;
         cur_buf_mut!(self);
         self.move_cursor_to_end_of_buffer()
     }
@@ -627,6 +628,7 @@ impl<'a> Editor<'a> {
     /// Moves to the start of history (ie. the earliest history entry).
     pub fn move_to_start_of_history(&mut self) -> io::Result<()> {
         self.hist_buf_valid = false;
+        self.vertical_col = None;
         if self.history.is_empty() {
             self.cur_history_loc = None;
             self.hist_buf_valid = false;
@@ -642,6 +644,7 @@ impl<'a> Editor<'a> {
     /// Moves to the end of history (ie. the new buffer).
     pub fn move_to_end_of_history(&mut self) -> io::Result<()> {
         self.hist_buf_valid = false;
+        self.vertical_col = None;
         if self.cur_history_loc.is_some() {
             self.cur_history_loc = None;
             self.hist_buf_valid = false;
@@ -870,17 +873,6 @@ impl<'a> Editor<'a> {
         let res = self.display_term();
         self.vertical_col = Some((self.cursor.curr_grapheme(), col, len));
         res
-    }
-
-    /// The column j and k keep stays after an undo group that changed
-    /// nothing.
-    pub(crate) fn keep_column(&mut self) {
-        let len = cur_buf!(self).num_actions();
-        if let Some((at, col, _)) = self.vertical_col
-            && at == self.cursor.curr_grapheme()
-        {
-            self.vertical_col = Some((at, col, len));
-        }
     }
 
     /// Moving up or down starts from the cursor's column (not the column of
