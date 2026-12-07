@@ -218,6 +218,8 @@ impl<'a> Editor<'a> {
             self.term.display(metrics, 0)?;
             self.clear_search();
         } else {
+            // The cursor goes after the last char (also in vi normal mode).
+            self.cursor.set_no_eol(false);
             self.cursor.move_cursor_to_end_of_line(cur_buf!(self));
             self.display_term_with_autosuggest(false)?;
         }

@@ -122,6 +122,14 @@ where it was buggy (noted below).
   escape (it is a separator) and completions with spaces start with a `"`
   instead of escaping the spaces, and `FilenameCompleter::new` is case
   insensitive.
+- Words (completion, Ctrl-W, Alt-f/Alt-b, `divide_words_by_space`) are
+  separated by any whitespace, newlines and tabs were part of a word: Tab on
+  the second line of a buffer completed `x\npri` (and could delete the
+  newline), completion at the end of a line other than the last never worked
+  and Ctrl-W at the start of a line joined it to the previous line.  A
+  backslash only escapes a space.
+- The default newline rule also continues a line ending with a backslash
+  followed by tabs.
 - History navigation could panic (index out of range) when a shared history
   file was reloaded with fewer entries.
 - Several possible integer underflows (`grapheme_before(0)`, cursor movement,

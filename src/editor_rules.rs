@@ -11,11 +11,13 @@ pub trait NewlineRule {
     }
 }
 
-/// Default NewlineRule implementation.
+/// Default NewlineRule implementation.  Spaces and tabs after the backslash
+/// are ignored (not newlines, an empty line after a continued line ends the
+/// input).
 pub fn last_non_ws_char_was_not_backslash(buf: &Buffer) -> bool {
     let mut found_backslash = false;
     for x in buf.range_graphemes_all().rev() {
-        if x == " " {
+        if x == " " || x == "\t" {
             continue;
         } else if x == "\\" {
             found_backslash = true;
@@ -37,30 +39,27 @@ pub trait WordDivideRule {
     }
 }
 
-/// Default WordDivideRule implementation.
+/// Default WordDivideRule implementation: words are separated by whitespace
+/// (spaces, tabs, newlines), a space escaped with a backslash is part of a
+/// word.
 pub fn divide_words_by_space(buf: &Buffer) -> Vec<(usize, usize)> {
     let mut res = Vec::new();
 
     let mut word_start = None;
-    let mut just_had_backslash = false;
+    let mut escaped = false;
 
-    let buf_vec = buf.range_graphemes_all();
-    for (i, c) in buf_vec.enumerate() {
-        if c == "\\" {
-            just_had_backslash = true;
-            continue;
-        }
-
-        if let Some(start) = word_start {
-            if c == " " && !just_had_backslash {
+    for (i, g) in buf.range_graphemes_all().enumerate() {
+        let is_space = !g.is_empty() && g.chars().all(char::is_whitespace);
+        let separator = is_space && !(escaped && g == " ");
+        if separator {
+            if let Some(start) = word_start.take() {
                 res.push((start, i));
-                word_start = None;
             }
-        } else if c != " " {
+        } else if word_start.is_none() {
             word_start = Some(i);
         }
-
-        just_had_backslash = false;
+        // A backslash escapes the next grapheme (\\ is an escaped backslash).
+        escaped = g == "\\" && !escaped;
     }
 
     if let Some(start) = word_start {
