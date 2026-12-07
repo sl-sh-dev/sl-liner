@@ -23,11 +23,16 @@ fn grapheme_width(g: &str) -> usize {
     util::text_width(g)
 }
 
+/// A tab is written as these spaces (a real tab would move the cursor to a
+/// tab stop that depends on the column).
+const TAB_SPACES: &str = "    ";
+const _: () = assert!(TAB_SPACES.len() == util::TAB_WIDTH);
+
 /// A line to write to the terminal, carriage returns would move the cursor to
-/// the start of the row so they are removed.
+/// the start of the row so they are removed and tabs are written as spaces.
 fn printable_line(line: &str) -> std::borrow::Cow<'_, str> {
-    if line.contains('\r') {
-        std::borrow::Cow::Owned(line.replace('\r', ""))
+    if line.contains(['\r', '\t']) {
+        std::borrow::Cow::Owned(line.replace('\r', "").replace('\t', TAB_SPACES))
     } else {
         std::borrow::Cow::Borrowed(line)
     }
@@ -53,12 +58,35 @@ fn draw_pos(pos: Pos, gw: usize, width: usize) -> Pos {
     }
 }
 
+/// Where grapheme g (not a newline) written at pos is drawn and the position
+/// after it.
+fn place(pos: Pos, g: &str, width: usize) -> (Pos, Pos) {
+    if g == "\t" {
+        // Written as spaces, they wrap one at a time.
+        let start = draw_pos(pos, 1, width);
+        let mut end = pos;
+        for _ in 0..TAB_SPACES.len() {
+            end = draw_pos(end, 1, width);
+            end.col += 1;
+        }
+        (start, end)
+    } else {
+        let gw = grapheme_width(g);
+        let start = draw_pos(pos, gw, width);
+        (
+            start,
+            Pos {
+                row: start.row,
+                col: start.col + gw,
+            },
+        )
+    }
+}
+
 /// Advance pos over line (which must not contain a newline).
 fn advance(mut pos: Pos, line: &str, width: usize) -> Pos {
     for g in line.graphemes(true) {
-        let gw = grapheme_width(g);
-        pos = draw_pos(pos, gw, width);
-        pos.col += gw;
+        pos = place(pos, g, width).1;
     }
     pos
 }
@@ -113,8 +141,8 @@ impl Metrics {
                 }
                 pos = after_newline(pos, prompt_width, width);
             } else {
-                let gw = grapheme_width(g);
-                pos = draw_pos(pos, gw, width);
+                let (start, end) = place(pos, g, width);
+                pos = start;
                 if i == cursor_idx {
                     // At the right margin (before a zero width grapheme) the
                     // cursor shows where the next char goes.
@@ -127,7 +155,7 @@ impl Metrics {
                         pos
                     });
                 }
-                pos.col += gw;
+                pos = end;
             }
         }
         let end_pending_wrap = pos.col >= width;
@@ -197,7 +225,26 @@ fn to_u16(n: usize) -> u16 {
     n.min(u16::MAX as usize) as u16
 }
 
-/// Truncate s to at most max_width columns, ending with … if truncated.
+/// Marks a truncated completion (ASCII, … is two columns wide on some
+/// terminals).
+const TRUNCATED: char = '>';
+
+/// A completion as displayed, control chars (a newline in a file name for
+/// instance) are shown as '?'.
+fn displayed_completion(s: &str) -> std::borrow::Cow<'_, str> {
+    if s.contains(char::is_control) {
+        std::borrow::Cow::Owned(
+            s.chars()
+                .map(|c| if c.is_control() { '?' } else { c })
+                .collect(),
+        )
+    } else {
+        std::borrow::Cow::Borrowed(s)
+    }
+}
+
+/// Truncate s to at most max_width columns, ending with TRUNCATED if
+/// truncated.
 fn truncate_to_width(s: &str, max_width: usize) -> String {
     if s.width() <= max_width {
         return s.to_string();
@@ -213,7 +260,7 @@ fn truncate_to_width(s: &str, max_width: usize) -> String {
         w += gw;
     }
     if max_width > 0 {
-        res.push('…');
+        res.push(TRUNCATED);
     }
     res
 }
@@ -317,7 +364,9 @@ impl<'a> Terminal<'a> {
     }
 
     pub fn write_prompt(&mut self, prompt: &str) -> io::Result<()> {
-        write!(self.buf, "{}", prompt).map_err(fmt_io_err)
+        // Tabs are spaces like in the buffer (the layout counts them so).
+        self.buf.push_str(&prompt.replace('\t', TAB_SPACES));
+        Ok(())
     }
 
     /// Write the completion list into output_buf, using at most max_rows rows
@@ -339,6 +388,10 @@ impl<'a> Terminal<'a> {
         }
         // Never write to the last column.
         let avail = width.saturating_sub(1).max(1);
+        let completions: Vec<_> = completions
+            .iter()
+            .map(|c| displayed_completion(c))
+            .collect();
         let max_word_width = completions.iter().map(|c| c.width()).max().unwrap_or(0);
         // Two spaces between columns (not after the last one).
         let col_width = max_word_width + 2;
@@ -768,7 +821,7 @@ mod tests {
         let (rows, out) = completion_list(&[&long, "short"], Some(0), 20, 24);
         assert_eq!(rows, 2);
         check_rows(rows, &out, 20);
-        assert!(out.contains('…'));
+        assert!(out.contains(TRUNCATED));
     }
 
     #[test]
@@ -855,9 +908,11 @@ mod tests {
     #[test]
     fn test_truncate_to_width() {
         assert_eq!("abc", truncate_to_width("abc", 3));
-        assert_eq!("ab…", truncate_to_width("abcd", 3));
-        assert_eq!("\u{1f980}…", truncate_to_width("\u{1f980}\u{1f980}", 3));
-        assert_eq!("…", truncate_to_width("abc", 1));
+        assert_eq!("ab>", truncate_to_width("abcd", 3));
+        assert_eq!("\u{1f980}>", truncate_to_width("\u{1f980}\u{1f980}", 3));
+        assert_eq!(">", truncate_to_width("abc", 1));
+        assert_eq!(displayed_completion("a\nb\tc"), "a?b?c");
+        assert_eq!(displayed_completion("abc"), "abc");
     }
 
     #[test]
@@ -930,5 +985,42 @@ mod tests {
         // Readline style markers and colors in the prompt have no width.
         let m = Metrics::from_text("\x01\x1b[31m\x02$\x01\x1b(B\x1b[m\x02 ", "", 0, 80);
         assert_eq!(m.cursor, pos(0, 2));
+    }
+
+    #[test]
+    fn test_tab_in_buffer() {
+        // A tab is written as 4 spaces and laid out that way.
+        let m = Metrics::from_text("$ ", "a\tb", 2, 80);
+        assert_eq!(m.cursor, pos(0, 7));
+        assert_eq!(m.end, pos(0, 8));
+        // The spaces wrap one at a time like the terminal does.
+        let m = Metrics::from_text("$ ", "abcdef\tb", 7, 10);
+        assert_eq!(m.cursor, pos(1, 2));
+        assert_eq!(m.end, pos(1, 3));
+        let m = Metrics::from_text("$ ", "abcdef\tb", 6, 10);
+        assert_eq!(m.cursor, pos(0, 8));
+        let mut out = Vec::new();
+        let mut buf = String::new();
+        let mut term = Terminal::new(None, &mut buf, &mut out);
+        let text = Buffer::from("a\tb");
+        let m = Metrics::from_text("$ ", "a\tb", 2, 80);
+        term.show_lines(&text, None, m, false).unwrap();
+        term.display(m, 0).unwrap();
+        let s = String::from_utf8(out).unwrap();
+        assert!(s.starts_with("a    b\r\x1B[7C"), "{:?}", s);
+    }
+
+    #[test]
+    fn test_tab_in_prompt() {
+        let mut out = Vec::new();
+        let mut buf = String::new();
+        let mut term = Terminal::new(None, &mut buf, &mut out);
+        term.write_prompt("a\t$ ").unwrap();
+        let m = Metrics::from_text("a\t$ ", "x", 1, 80);
+        assert_eq!(m.cursor, pos(0, 8));
+        term.show_lines(&Buffer::from("x"), None, m, false).unwrap();
+        term.display(m, 0).unwrap();
+        let s = String::from_utf8(out).unwrap();
+        assert!(s.starts_with("a    $ x"), "{:?}", s);
     }
 }

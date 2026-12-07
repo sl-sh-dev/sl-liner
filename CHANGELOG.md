@@ -23,7 +23,7 @@ where it was buggy (noted below).
   number of completions was a multiple of the number of columns.  The
   completion list is now width aware (wide chars), never writes to the last
   column (rows that exactly filled the terminal wrapped on some terminals),
-  truncates completions wider than the terminal with `…` and pages (around the
+  truncates completions wider than the terminal with `>` and pages (around the
   highlighted completion, with a `[first-last of total]` status row) when it
   does not fit on the screen instead of scrolling the prompt away.
 - Cycling through completions redraws once per Tab instead of three times
@@ -71,6 +71,12 @@ where it was buggy (noted below).
   supports bracketed paste (by sending a paste) the sequence is only
   recognized if no more input was already waiting when the first key was
   read, after that typed keys that arrive together (a slow link) still work.
+- Pasted text (with bracketed paste) is inserted as text in one step (one
+  undo): a newline in it no longer enters the line (pasting several lines ran
+  the first one) and a tab no longer completes.  Carriage returns become
+  newlines, other control chars (escape sequences) and trailing newlines are
+  dropped.  A paste whose end marker is lost ends after 2 seconds without
+  input.
 - Vi: the esc sequence with a count (`3ijk`) deleted count chars instead of
   one and repeated the first key of the sequence, its first key was part of
   what `.` repeats, and undo after it removed the wrong text (the deletion was
@@ -96,13 +102,26 @@ where it was buggy (noted below).
   char).
 - Ctrl-C and Ctrl-D now always end the line on the terminal (Ctrl-C on a line
   ending with `\` added a newline to the buffer and with a completion list
-  shown did not move to a new line).
+  shown did not move to a new line).  Ctrl-C during a history search leaves
+  the search prompt and match shown (it showed the search term as the line).
+- A tab in the buffer or prompt was written as is (the terminal moved to the
+  next tab stop) but counted as one column, misplacing the cursor.  Tabs are
+  now displayed as 4 spaces (`\t` in the search prompt).
+- Control chars in a completion (e.g. a newline in a file name) are shown as
+  `?` in the completion list instead of breaking its layout.
 - `Context::read_line` looped forever (busy) when the console reached end of
   input, it now returns an `UnexpectedEof` error.
 - `FilenameCompleter`: case insensitive completion did not work, a leading
   quote (`"some fi`) dropped the last char of the word and the quote was lost
   in the completions, completing `..` and absolute paths is more consistent.
   Case insensitive matching applies to the last part of the path.
+- `FilenameCompleter` on Windows (untested on Windows so far): a drive
+  relative path (`C:foo`) completes in that drive's current directory instead
+  of the working directory, a directory ends with the separator that was
+  typed (`\` if none) instead of always `/`, a backslash is not taken as an
+  escape (it is a separator) and completions with spaces start with a `"`
+  instead of escaping the spaces, and `FilenameCompleter::new` is case
+  insensitive.
 - History navigation could panic (index out of range) when a shared history
   file was reloaded with fewer entries.
 - Several possible integer underflows (`grapheme_before(0)`, cursor movement,
@@ -122,7 +141,8 @@ as several entries, as before).  Existing history files are read as before.
 - `Editor::finish_line()`, `Editor::set_input_pending()`,
   `Editor::is_input_pending()`, `Editor::delete_until_keep_register()` and
   `Buffer::remove_keep_register()` were added.
-- `Context::set_bracketed_paste()` (on by default).
+- `Context::set_bracketed_paste()` (on by default) and
+  `Editor::insert_pasted()`.
 - `KeyMap::overrides_key()` (default `false`) lets a keymap handle keys that
   are otherwise shared bindings (Tab, Enter, Ctrl-R...).
 - `Editor::is_searching()` (incremental history search in progress).

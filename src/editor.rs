@@ -191,15 +191,36 @@ impl<'a> Editor<'a> {
         self.input_pending
     }
 
-    /// Display the final state of the line (no autosuggestion, completions or
-    /// search, cursor at the end) and move to the next line.  Used when the
-    /// line is done (entered or aborted).
+    /// Display the final state of the line (no autosuggestion or completions,
+    /// cursor at the end) and move to the next line.  Used when the line is
+    /// done (entered or aborted).  A history search in progress (aborted) is
+    /// left as it is shown, the search prompt and the match.
     pub fn finish_line(&mut self) -> io::Result<()> {
         self.history_fresh = false;
-        self.clear_search();
         self.show_completions_hint = None;
-        self.cursor.move_cursor_to_end_of_line(cur_buf!(self));
-        self.display_term_with_autosuggest(false)?;
+        if self.is_search() {
+            let prompt = self.get_prompt();
+            let is_match = self.autosuggestion.is_some();
+            let shown = match &self.autosuggestion {
+                Some(m) => m.clone(),
+                None => cur_buf!(self).clone(),
+            };
+            let metrics = Metrics::from_text(
+                &prompt,
+                &shown.to_string(),
+                shown.num_graphemes(),
+                util::terminal_width()?,
+            );
+            self.term.clear_after_cursor()?;
+            self.term.write_prompt(&prompt)?;
+            self.term
+                .show_lines(&shown, is_match.then_some(&shown), metrics, true)?;
+            self.term.display(metrics, 0)?;
+            self.clear_search();
+        } else {
+            self.cursor.move_cursor_to_end_of_line(cur_buf!(self));
+            self.display_term_with_autosuggest(false)?;
+        }
         self.term.write_newline()?;
         self.term.flush()
     }
@@ -602,6 +623,17 @@ impl<'a> Editor<'a> {
         self.display_term()
     }
 
+    /// Insert pasted text at the cursor as text (newlines and tabs are not
+    /// commands).  Carriage returns become newlines, other control chars
+    /// (except tab) and trailing newlines are removed.  It is one undo step.
+    pub fn insert_pasted(&mut self, text: &str) -> io::Result<()> {
+        let text = util::clean_paste(text);
+        if text.is_empty() {
+            return Ok(());
+        }
+        self.insert_str_after_cursor(&text)
+    }
+
     /// Inserts a character directly after the cursor, moving the cursor to the right.
     pub fn insert_after_cursor(&mut self, c: char) -> io::Result<()> {
         self.cursor.insert_char_after_cursor(cur_buf_mut!(self), c);
@@ -821,7 +853,8 @@ impl<'a> Editor<'a> {
                 .current_buffer()
                 .to_string()
                 .replace('\n', "\\n")
-                .replace('\r', "\\r");
+                .replace('\r', "\\r")
+                .replace('\t', "\\t");
             format!(
                 "{}(search)'{}{}{}` ({}/{}):{} ",
                 prefix,
@@ -1444,5 +1477,50 @@ mod tests {
         ed.current_buffer_mut()
             .insert_register_around_idx(3, 1, false);
         assert_eq!(ed.current_buffer().to_string(), "onetwo");
+    }
+
+    #[test]
+    fn test_paste() {
+        let mut out = Vec::new();
+        let mut history = History::new();
+        let mut buf = String::new();
+        let rules = DefaultEditorRules::default();
+        let mut ed = new_editor(&mut out, &mut history, &mut buf, &rules);
+        ed.insert_str_after_cursor("x").unwrap();
+        ed.move_cursor_to_start_of_line().unwrap();
+        // Newlines and tabs are text, CR/CRLF are newlines, escapes and other
+        // controls are dropped, trailing newlines too.
+        ed.insert_pasted("a\tb\r\nc\rd\x1b\x07\u{e9}\n\n").unwrap();
+        assert_eq!(ed.current_buffer().to_string(), "a\tb\nc\nd\u{e9}x");
+        assert_eq!(ed.cursor(), 8);
+        // One undo step.
+        ed.undo();
+        assert_eq!(ed.current_buffer().to_string(), "x");
+        // Nothing left to paste.
+        ed.insert_pasted("\n\x1b").unwrap();
+        assert_eq!(ed.current_buffer().to_string(), "x");
+    }
+
+    #[test]
+    fn test_finish_line_during_search() {
+        // Aborting a search leaves the search prompt and the match shown (it
+        // used to show the search term as if it was the line).
+        let mut out = Vec::new();
+        let mut history = History::new();
+        history.push("cargo build").unwrap();
+        let mut buf = String::new();
+        let rules = DefaultEditorRules::default();
+        {
+            let mut ed = new_editor(&mut out, &mut history, &mut buf, &rules);
+            ed.search(false).unwrap();
+            ed.insert_str_after_cursor("bui").unwrap();
+            ed.finish_line().unwrap();
+            assert!(!ed.is_searching());
+        }
+        let s = String::from_utf8(out).unwrap();
+        let last = s.rsplit("\x1B[J").next().unwrap();
+        assert!(last.contains("(search)"), "{:?}", last);
+        assert!(last.contains("cargo build"), "{:?}", last);
+        assert!(last.ends_with("\r\n"), "{:?}", last);
     }
 }

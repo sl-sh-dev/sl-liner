@@ -7,11 +7,32 @@ pub fn last_prompt_line_width<S: AsRef<str>>(s: S) -> usize {
     text_width(&remove_codes(last_prompt_line))
 }
 
-/// Display width of text, control characters (that do not move the cursor
-/// right, \r, readline style \x01/\x02 markers...) have no width.
-pub fn text_width(text: &str) -> usize {
-    text.split(char::is_control).map(|s| s.width()).sum()
+/// Clean up pasted text: carriage returns (and CRLF) become newlines, other
+/// control chars except tab are removed as are trailing newlines (pasting a
+/// copied line does not leave an empty line after it).
+pub fn clean_paste(text: &str) -> String {
+    let text = text.replace("\r\n", "\n").replace('\r', "\n");
+    let mut text: String = text
+        .chars()
+        .filter(|&c| !c.is_control() || c == '\n' || c == '\t')
+        .collect();
+    text.truncate(text.trim_end_matches('\n').len());
+    text
 }
+
+/// Display width of text, control characters (that do not move the cursor
+/// right, \r, readline style \x01/\x02 markers...) have no width except tab
+/// which is displayed as TAB_WIDTH spaces.
+pub fn text_width(text: &str) -> usize {
+    let tabs = text.matches('\t').count();
+    text.split(char::is_control)
+        .map(|s| s.width())
+        .sum::<usize>()
+        + tabs * TAB_WIDTH
+}
+
+/// Number of spaces a tab in the buffer is displayed as.
+pub const TAB_WIDTH: usize = 4;
 
 pub fn find_longest_common_prefix<T: Clone + Eq>(among: &[Vec<T>]) -> Option<Vec<T>> {
     let (first, rest) = among.split_first()?;
@@ -150,5 +171,13 @@ mod tests {
         assert_eq!(text_width("a\x01b\rc"), 3);
         assert_eq!(text_width("\u{4e2d}a"), 3);
         assert_eq!(last_prompt_line_width("\x01\x1b[1m\x02> "), 2);
+    }
+
+    #[test]
+    fn test_clean_paste() {
+        assert_eq!(clean_paste("a\r\nb\rc\n"), "a\nb\nc");
+        assert_eq!(clean_paste("\ta\x1b[1mb\x00\u{9b}"), "\ta[1mb");
+        assert_eq!(clean_paste("\n\r\n"), "");
+        assert_eq!(text_width("\ta"), TAB_WIDTH + 1);
     }
 }
