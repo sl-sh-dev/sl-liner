@@ -196,6 +196,11 @@ impl Metrics {
     pub(crate) fn num_rows(&self) -> usize {
         self.end.row + 1
     }
+
+    #[cfg(test)]
+    pub(crate) fn cursor_rc(&self) -> (usize, usize) {
+        (self.cursor.row, self.cursor.col)
+    }
 }
 
 /// An interface to simplify writing to and clearing the terminal. This is where most
@@ -321,7 +326,7 @@ impl Clip {
         let mut rest = stream;
         while let Some(c) = rest.chars().next() {
             if c == '\x1B' {
-                let len = escape_len(rest);
+                let len = util::escape_len(rest);
                 let esc = &rest[..len];
                 if let Some(n) = esc.strip_prefix("\x1B[").and_then(|e| e.strip_suffix('C')) {
                     // Cursor right, positions are handled by move_to.
@@ -353,32 +358,6 @@ impl Clip {
 }
 
 /// Length of the escape sequence s starts with (CSI, OSC or ESC + one char).
-fn escape_len(s: &str) -> usize {
-    let b = s.as_bytes();
-    match b.get(1) {
-        Some(b'[') => b[2..]
-            .iter()
-            .position(|c| (0x40..=0x7E).contains(c))
-            .map_or(b.len(), |i| i + 3),
-        Some(b']') => {
-            // Ends with BEL or ST (ESC \\).
-            let mut i = 2;
-            while i < b.len() {
-                if b[i] == 0x07 {
-                    return i + 1;
-                }
-                if b[i] == 0x1B && b.get(i + 1) == Some(&b'\\') {
-                    return i + 2;
-                }
-                i += 1;
-            }
-            b.len()
-        }
-        Some(_) => 1 + s[1..].chars().next().map_or(0, char::len_utf8),
-        None => 1,
-    }
-}
-
 fn fmt_io_err(err: std::fmt::Error) -> io::Error {
     io::Error::other(err.to_string())
 }
@@ -684,7 +663,9 @@ impl<'a> Terminal<'a> {
     ) -> io::Result<usize> {
         // If we're cycling through completions, show those
         let mut completion_lines = 0;
-        if let Some((completions, i)) = show_completions_hint {
+        if let Some((completions, i)) = show_completions_hint
+            && max_rows > 0
+        {
             let width = util::terminal_width()?;
             completion_lines =
                 Self::print_completion_list(completions, *i, self.buf, width, max_rows)?;

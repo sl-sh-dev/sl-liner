@@ -39,4 +39,6 @@ pub use grapheme_iter::GraphemeIter;
 #[cfg(test)]
 mod test;
 #[cfg(test)]
+mod test_display;
+#[cfg(test)]
 mod test_multiline;

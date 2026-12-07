@@ -1070,7 +1070,12 @@ impl<'a> Editor<'a> {
         // Keep the completion list (and the line) on the screen, the display
         // can not move the cursor above the top of the screen.
         let (_, term_rows) = util::terminal_size()?;
-        let max_completion_rows = term_rows.saturating_sub(metrics.num_rows()).max(1);
+        let mut max_completion_rows = term_rows.saturating_sub(metrics.num_rows()).max(1);
+        if clip && metrics.num_rows() + max_completion_rows > term_rows {
+            // The line is clipped, it needs two rows (one spare, see
+            // Terminal::display).
+            max_completion_rows = term_rows.saturating_sub(2);
+        }
         let completion_lines = self
             .term
             .maybe_write_completions(self.show_completions_hint.as_ref(), max_completion_rows)?;

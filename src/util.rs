@@ -47,52 +47,56 @@ pub fn find_longest_common_prefix<T: Clone + Eq>(among: &[Vec<T>]) -> Option<Vec
     }
 }
 
-enum AnsiState {
-    Norm,
-    Esc,
-    EscIntermediate,
-    Csi,
-    Osc,
-    OscEsc,
-}
-
 /// Remove ANSI escape sequences (CSI and OSC as well as two byte escapes) from
 /// input.
 pub fn remove_codes(input: &str) -> Cow<'_, str> {
     if input.contains('\x1B') {
         let mut clean = String::new();
-
-        let mut s = AnsiState::Norm;
-        for c in input.chars() {
-            match s {
-                AnsiState::Norm => match c {
-                    '\x1B' => s = AnsiState::Esc,
-                    _ => clean.push(c),
-                },
-                AnsiState::Esc => match c {
-                    '[' => s = AnsiState::Csi,
-                    ']' => s = AnsiState::Osc,
-                    // ESC ( B (from tput sgr0) and the like.
-                    '\x20'..='\x2F' => s = AnsiState::EscIntermediate,
-                    _ => s = AnsiState::Norm,
-                },
-                AnsiState::EscIntermediate if ('\x20'..='\x2F').contains(&c) => {}
-                AnsiState::EscIntermediate => s = AnsiState::Norm,
-                // A CSI sequence ends with a byte in 0x40..=0x7E.
-                AnsiState::Csi if ('\x40'..='\x7E').contains(&c) => s = AnsiState::Norm,
-                AnsiState::Csi => {}
-                // An OSC sequence ends with BEL or ST (ESC \).
-                AnsiState::Osc if c == '\x07' => s = AnsiState::Norm,
-                AnsiState::Osc if c == '\x1B' => s = AnsiState::OscEsc,
-                AnsiState::Osc => {}
-                AnsiState::OscEsc if c == '\\' => s = AnsiState::Norm,
-                AnsiState::OscEsc => s = AnsiState::Osc,
-            }
+        let mut rest = input;
+        while let Some(i) = rest.find('\x1B') {
+            clean.push_str(&rest[..i]);
+            rest = &rest[i + escape_len(&rest[i..])..];
         }
-
+        clean.push_str(rest);
         Cow::Owned(clean)
     } else {
         Cow::Borrowed(input)
+    }
+}
+
+/// The length in bytes of the escape sequence at the start of s (s starts
+/// with ESC): CSI (`ESC [` to a final byte in 0x40..=0x7E), OSC (`ESC ]` to
+/// BEL or ST), ESC with intermediate bytes (`ESC ( B` from tput sgr0) or ESC
+/// and one char.  An unterminated sequence is the rest of s.  The display
+/// (drawing a part of the buffer) and the width of a prompt use this.
+pub(crate) fn escape_len(s: &str) -> usize {
+    let b = s.as_bytes();
+    match b.get(1) {
+        Some(b'[') => b[2..]
+            .iter()
+            .position(|c| (0x40..=0x7E).contains(c))
+            .map_or(b.len(), |i| i + 3),
+        Some(b']') => {
+            let mut i = 2;
+            while i < b.len() {
+                if b[i] == 0x07 {
+                    return i + 1;
+                }
+                if b[i] == 0x1B && b.get(i + 1) == Some(&b'\\') {
+                    return i + 2;
+                }
+                i += 1;
+            }
+            b.len()
+        }
+        Some(_) => {
+            let mut i = 1;
+            while matches!(b.get(i), Some(0x20..=0x2F)) {
+                i += 1;
+            }
+            i + s[i..].chars().next().map_or(0, char::len_utf8)
+        }
+        None => 1,
     }
 }
 

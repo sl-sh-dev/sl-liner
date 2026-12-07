@@ -44,8 +44,10 @@ where it was buggy (noted below).
 - A buffer taller than the terminal was drawn wrong (the cursor could not
   move above the top of the screen, so it was on the wrong row, edits went to
   rows that were not shown and every redraw added a copy of the buffer to the
-  scrollback).  Only the rows around the cursor are shown now, the whole
-  buffer is written when the line is done.
+  scrollback).  Now only as many rows as fit are shown (the cursor's row is
+  the bottom one, or the buffer's last rows) and the whole buffer is written
+  when the line is done.  A prompt with an `ESC ( B` (from `tput sgr0`) is
+  drawn right in the clipped display.
 - Enter while an autosuggestion was shown computed the layout with the
   autosuggestion but did not draw it, which could leave the cursor on the
   wrong row before the newline.
