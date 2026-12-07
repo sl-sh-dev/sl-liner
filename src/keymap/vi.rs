@@ -425,6 +425,8 @@ pub struct Vi {
     esc_sequence_start: Option<Instant>,
     // Replaying keys (repeat or a count), not typed.
     replaying: bool,
+    // A pending command was aborted (the rest of a replay is not run).
+    aborted: bool,
     // The text of a whole line yanked or deleted (yy, dd), paste puts it on a
     // line of its own while it is still in the register.
     linewise_register: Option<String>,
@@ -453,6 +455,7 @@ impl Default for Vi {
             esc_sequence_start: None,
             replaying: false,
             linewise_register: None,
+            aborted: false,
             keyword_rule: Box::new(DefaultViKeywordRule::new()),
             normal_prompt_prefix: None,
             normal_prompt_suffix: None,
@@ -639,6 +642,11 @@ impl Vi {
 
     /// Return to normal mode.
     fn normal_mode_abort<'a>(&mut self, ed: &mut Editor<'a>) -> io::Result<()> {
+        // An aborted c (Insert under the Delete) ends its undo group.
+        if self.mode_stack.0.contains(&Mode::Insert) {
+            ed.current_buffer_mut().end_undo_group();
+        }
+        self.aborted = true;
         self.mode_stack.clear();
         ed.set_no_eol(true);
         self.count = 0;
@@ -666,27 +674,18 @@ impl Vi {
     }
 
     /// Each repeat of an insert started with o or O (a count) is on a new
-    /// line.
+    /// line after the text inserted (vim).
     fn open_line_for_repeat<'a>(&mut self, ed: &mut Editor<'a>) -> io::Result<()> {
         match self.last_insert.map(|k| k.code) {
-            Some(KeyCode::Char('o')) => {
-                let end = ed.line_end();
-                ed.move_cursor_to(end)?;
-                ed.insert_newline()
-            }
-            Some(KeyCode::Char('O')) => {
-                let start = ed.line_start();
-                ed.move_cursor_to(start)?;
-                ed.insert_newline()?;
-                ed.move_cursor_left(1)
-            }
+            Some(KeyCode::Char('o' | 'O')) => ed.insert_newline(),
             _ => Ok(()),
         }
     }
 
-    /// With an operator (dw, cw, yw) a word motion that went past the last
-    /// word of a line to the first word of a later line stops at the end of
-    /// that last word (vim), the newline is not part of the text.
+    /// With an operator (dw, cw, yw) a word motion that went past the end of
+    /// a line to the first word of a later line stops at the end of that line
+    /// (vim), the newline is not part of the text (unless the line is
+    /// empty).
     fn stop_word_motion_at_line_end<'a>(&self, ed: &mut Editor<'a>) -> io::Result<()> {
         let (Mode::Delete(start) | Mode::Yank(start)) = self.mode() else {
             return Ok(());
@@ -701,15 +700,21 @@ impl Vi {
         {
             return Ok(());
         }
-        let mut pos = line_start;
-        while pos > start
+        // The line the motion left (skipping empty lines).
+        let mut last = line_start;
+        while last > start
             && buf
-                .grapheme_before(pos)
+                .grapheme_before(last)
                 .is_some_and(|g| g.chars().all(char::is_whitespace))
         {
-            pos -= 1;
+            last -= 1;
         }
-        ed.move_cursor_to(pos)
+        let pos = ed.line_end_of(last);
+        if pos > start {
+            ed.move_cursor_to(pos)
+        } else {
+            Ok(())
+        }
     }
 
     /// Get the current count or the number of chars before the cursor on the
@@ -804,6 +809,7 @@ impl Vi {
     }
 
     fn replay<'a>(&mut self, keys: &[Key], ed: &mut Editor<'a>) -> io::Result<()> {
+        self.aborted = false;
         if let Some(insert_key) = self.last_insert {
             // enter insert mode if necessary
             self.handle_key_core(insert_key, ed)?;
@@ -811,6 +817,11 @@ impl Vi {
 
         for k in keys {
             self.handle_key_core(*k, ed)?;
+            // The command did not happen (cf. with no . on the line), the
+            // rest of the keys are not commands.
+            if self.aborted {
+                return Ok(());
+            }
         }
 
         if self.last_insert.is_some() {
@@ -854,6 +865,7 @@ impl Vi {
                     self.last_count = self.count;
                     let was_replaying = mem::replace(&mut self.replaying, true);
                     let mut res = Ok(());
+                    self.aborted = false;
                     'repeat: for _ in 1..self.count {
                         let keys = mem::take(&mut self.last_command);
                         res = self.open_line_for_repeat(ed);
@@ -862,7 +874,7 @@ impl Vi {
                         }
                         for k in keys {
                             res = self.handle_key_core(k, ed);
-                            if res.is_err() {
+                            if res.is_err() || self.aborted {
                                 break 'repeat;
                             }
                         }
@@ -1053,7 +1065,9 @@ impl Vi {
                             // handle special 'c' key stuff
                             self.current_insert = Some(key);
                             self.current_command.clear();
-                            self.set_mode(Insert, ed)?;
+                            // what . repeats is replaced when the change is
+                            // done (not if it is aborted)
+                            self.set_mode_preserve_last(Insert, ed)?;
                         }
 
                         let start_pos = ed.cursor();
@@ -1942,7 +1956,8 @@ impl KeyMap for Vi {
             && !editor.is_searching())
             // Enter while a command is pending (r, d, c, y, f...) is part
             // of the command (r<Enter> splits the line, the others abort).
-            || (key == Key::new(KeyCode::Char('\n'))
+            || ((key == Key::new(KeyCode::Char('\n'))
+                || key == Key::new_mod(KeyCode::Char('\n'), KeyMod::Alt))
                 && !matches!(self.mode(), Mode::Normal | Mode::Insert))
     }
 

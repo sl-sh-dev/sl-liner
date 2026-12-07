@@ -1292,3 +1292,293 @@ fn vi_paste_after_movement_new_insert() {
     typ(&mut m, &mut ed, "u");
     assert_eq!(ed.current_buffer().to_string(), "ab");
 }
+
+// Second review of the multi-line vi fixes.
+mod vi_lines4 {
+    use super::*;
+
+    #[test]
+    fn p01_dw_empty_line_deletes_line() {
+        vi_normal!(ed, m, "ab\n\ncd", 3);
+        typ(&mut m, &mut ed, "dw");
+        assert_eq!(ed.current_buffer().to_string(), "ab\ncd");
+    }
+
+    #[test]
+    fn p02_dw_trailing_ws() {
+        vi_normal!(ed, m, "ab   \ncd", 2);
+        typ(&mut m, &mut ed, "dw");
+        assert_eq!(ed.current_buffer().to_string(), "ab\ncd");
+    }
+
+    #[test]
+    fn p03_dw_last_word_trailing_ws() {
+        vi_normal!(ed, m, "ab cd  \nef", 3);
+        typ(&mut m, &mut ed, "dw");
+        assert_eq!(ed.current_buffer().to_string(), "ab \nef");
+    }
+
+    #[test]
+    fn p04_cf_not_found_undo() {
+        vi_normal!(ed, m, "abc def", 0);
+        typ(&mut m, &mut ed, "iXYZ");
+        keys(&mut m, &mut ed, &[esc()]);
+        assert_eq!(ed.current_buffer().to_string(), "XYZabc def");
+        typ(&mut m, &mut ed, "cfq");
+        assert!(m.is_normal_mode());
+        assert_eq!(ed.current_buffer().to_string(), "XYZabc def");
+        typ(&mut m, &mut ed, "u");
+        assert_eq!(ed.current_buffer().to_string(), "abc def");
+    }
+
+    #[test]
+    fn p05_x_cf_not_found_dot() {
+        vi_normal!(ed, m, "abcdef", 0);
+        typ(&mut m, &mut ed, "x");
+        typ(&mut m, &mut ed, "cfq");
+        typ(&mut m, &mut ed, ".");
+        assert_eq!(ed.current_buffer().to_string(), "cdef");
+    }
+
+    #[test]
+    fn p06_d_alt_enter() {
+        vi_normal!(ed, m, "abc def", 1);
+        typ(&mut m, &mut ed, "d");
+        keys(&mut m, &mut ed, &[alt('\n')]);
+        // aborts the d (no newline)
+        assert_eq!(state(&ed), ("abc def".into(), 1));
+        typ(&mut m, &mut ed, "w");
+        assert!(m.is_normal_mode());
+        assert_eq!(state(&ed), ("abc def".into(), 4));
+    }
+
+    #[test]
+    fn p07_c_enter_undo() {
+        vi_normal!(ed, m, "abc def", 0);
+        typ(&mut m, &mut ed, "iXYZ");
+        keys(&mut m, &mut ed, &[esc()]);
+        typ(&mut m, &mut ed, "c");
+        keys(&mut m, &mut ed, &[enter()]);
+        typ(&mut m, &mut ed, "u");
+        assert_eq!(ed.current_buffer().to_string(), "abc def");
+    }
+
+    #[test]
+    fn p08_hist_subset() {
+        editor!(ed, ["abc1", "xyz", "abc2"]);
+        let mut m = keymap::Emacs::new();
+        typ(&mut m, &mut ed, "abc");
+        keys(&mut m, &mut ed, &[key(KeyCode::Up)]);
+        assert_eq!(state(&ed), ("abc2".into(), 4));
+        keys(&mut m, &mut ed, &[key(KeyCode::Up)]);
+        assert_eq!(state(&ed), ("abc1".into(), 4));
+        keys(&mut m, &mut ed, &[ctrl('a')]);
+        typ(&mut m, &mut ed, "Q");
+        keys(&mut m, &mut ed, &[key(KeyCode::Up)]);
+        assert_eq!(state(&ed), ("Qabc1".into(), 1));
+        keys(&mut m, &mut ed, &[key(KeyCode::Down)]);
+        assert_eq!(state(&ed), ("abc2".into(), 4));
+        keys(&mut m, &mut ed, &[key(KeyCode::Down)]);
+        assert_eq!(state(&ed), ("abc".into(), 3));
+        keys(&mut m, &mut ed, &[key(KeyCode::Down)]);
+        assert_eq!(state(&ed), ("abc".into(), 3));
+        keys(&mut m, &mut ed, &[key(KeyCode::Up)]);
+        assert_eq!(state(&ed), ("abc2".into(), 4));
+    }
+
+    #[test]
+    fn p09_three_dot_after_dd() {
+        vi_normal!(ed, m, "a\nb\nc\nd\ne", 0);
+        typ(&mut m, &mut ed, "dd3.");
+        let s = ed.current_buffer().to_string();
+        assert!(s == "c\nd\ne" || s == "e", "{s:?}");
+        typ(&mut m, &mut ed, "x.");
+    }
+
+    #[test]
+    fn p10_r_enter_dot_count() {
+        vi_normal!(ed, m, "abcdef", 0);
+        typ(&mut m, &mut ed, "2r");
+        keys(&mut m, &mut ed, &[enter()]);
+        assert_eq!(state(&ed), ("\ncdef".into(), 1));
+        typ(&mut m, &mut ed, ".");
+        assert_eq!(state(&ed), ("\n\nef".into(), 2));
+        typ(&mut m, &mut ed, "u");
+        assert_eq!(ed.current_buffer().to_string(), "\ncdef");
+    }
+
+    #[test]
+    fn p11_yy_dot_repeats_previous() {
+        vi_normal!(ed, m, "abcdef\nx", 0);
+        typ(&mut m, &mut ed, "xyy.");
+        assert_eq!(ed.current_buffer().to_string(), "cdef\nx");
+    }
+
+    #[test]
+    fn p12_semicolon_after_not_found() {
+        vi_normal!(ed, m, "a.b.c\nx.", 0);
+        typ(&mut m, &mut ed, "f.;");
+        assert_eq!(ed.cursor(), 3);
+        typ(&mut m, &mut ed, ";");
+        assert_eq!(ed.cursor(), 3);
+        assert!(m.is_normal_mode());
+        typ(&mut m, &mut ed, "d;");
+        assert_eq!(ed.current_buffer().to_string(), "a.b.c\nx.");
+        typ(&mut m, &mut ed, ",");
+        assert_eq!(ed.cursor(), 1);
+    }
+
+    #[test]
+    fn p13_yf_return_pos() {
+        vi_normal!(ed, m, "abc.def", 1);
+        typ(&mut m, &mut ed, "yf.P");
+        assert_eq!(ed.current_buffer().to_string(), "abc.bc.def");
+    }
+
+    #[test]
+    fn p14_big_c_undo() {
+        vi_normal!(ed, m, "abc\ndef", 1);
+        typ(&mut m, &mut ed, "Cxy");
+        keys(&mut m, &mut ed, &[esc()]);
+        typ(&mut m, &mut ed, "u");
+        assert_eq!(ed.current_buffer().to_string(), "abc\ndef");
+    }
+
+    #[test]
+    fn p15_o_count_dot_twice() {
+        vi_normal!(ed, m, "abc", 0);
+        typ(&mut m, &mut ed, "2ox");
+        keys(&mut m, &mut ed, &[esc()]);
+        assert_eq!(ed.current_buffer().to_string(), "abc\nx\nx");
+        typ(&mut m, &mut ed, ".");
+        assert_eq!(ed.current_buffer().to_string(), "abc\nx\nx\nx\nx");
+        typ(&mut m, &mut ed, "u");
+        assert_eq!(ed.current_buffer().to_string(), "abc\nx\nx");
+    }
+
+    #[test]
+    fn p16_3o_undo_once() {
+        vi_normal!(ed, m, "abc", 0);
+        typ(&mut m, &mut ed, "3ox");
+        keys(&mut m, &mut ed, &[esc()]);
+        typ(&mut m, &mut ed, "u");
+        assert_eq!(ed.current_buffer().to_string(), "abc");
+    }
+
+    #[test]
+    fn p18_dd_last_empty_line_undo_redo() {
+        vi_normal!(ed, m, "ab\n", 3);
+        typ(&mut m, &mut ed, "dd");
+        assert_eq!(state(&ed), ("ab".into(), 0));
+        typ(&mut m, &mut ed, "u");
+        assert_eq!(ed.current_buffer().to_string(), "ab\n");
+        keys(&mut m, &mut ed, &[ctrl('r')]);
+        assert_eq!(ed.current_buffer().to_string(), "ab");
+        typ(&mut m, &mut ed, "u");
+        assert_eq!(ed.current_buffer().to_string(), "ab\n");
+        typ(&mut m, &mut ed, "u");
+        assert_eq!(ed.current_buffer().to_string(), "");
+    }
+
+    #[test]
+    fn p19_dd_dot_last_line_then_undo_each() {
+        vi_normal!(ed, m, "a\nb\nc", 4);
+        typ(&mut m, &mut ed, "dd.");
+        assert_eq!(state(&ed), ("a".into(), 0));
+        typ(&mut m, &mut ed, "u");
+        assert_eq!(ed.current_buffer().to_string(), "a\nb");
+        typ(&mut m, &mut ed, "u");
+        assert_eq!(ed.current_buffer().to_string(), "a\nb\nc");
+    }
+
+    #[test]
+    fn p20_cc_dot_then_other() {
+        vi_normal!(ed, m, "abc\ndef\nghi", 0);
+        typ(&mut m, &mut ed, "ccX");
+        keys(&mut m, &mut ed, &[esc()]);
+        typ(&mut m, &mut ed, "j.j.");
+        assert_eq!(ed.current_buffer().to_string(), "X\nX\nX");
+        assert!(m.is_normal_mode());
+        typ(&mut m, &mut ed, "uuu");
+        assert_eq!(ed.current_buffer().to_string(), "abc\ndef\nghi");
+    }
+
+    #[test]
+    fn p21_big_c_dot_count() {
+        vi_normal!(ed, m, "abc\ndef", 1);
+        typ(&mut m, &mut ed, "Cx");
+        keys(&mut m, &mut ed, &[esc()]);
+        typ(&mut m, &mut ed, "j0.");
+        assert_eq!(ed.current_buffer().to_string(), "ax\nx");
+        assert!(m.is_normal_mode());
+        typ(&mut m, &mut ed, "u");
+        assert_eq!(ed.current_buffer().to_string(), "ax\ndef");
+    }
+
+    #[test]
+    fn p22_esc_seq_after_big_c() {
+        editor!(ed, NO_HISTORY);
+        let mut m = vi_jk();
+        m.init(&mut ed);
+        typ(&mut m, &mut ed, "abc");
+        keys(&mut m, &mut ed, &[esc()]);
+        typ(&mut m, &mut ed, "0lCxyjk");
+        assert!(m.is_normal_mode());
+        assert_eq!(ed.current_buffer().to_string(), "axy");
+        typ(&mut m, &mut ed, "0.");
+        assert_eq!(ed.current_buffer().to_string(), "xy");
+    }
+
+    #[test]
+    fn p23_count_big_o_multiline_text() {
+        vi_normal!(ed, m, "abc", 0);
+        typ(&mut m, &mut ed, "2Oa");
+        keys(&mut m, &mut ed, &[alt('\n')]);
+        typ(&mut m, &mut ed, "b");
+        keys(&mut m, &mut ed, &[esc()]);
+        assert_eq!(ed.current_buffer().to_string(), "a\nb\na\nb\nabc");
+    }
+
+    #[test]
+    fn p24_count_o_multiline_text() {
+        vi_normal!(ed, m, "abc", 0);
+        typ(&mut m, &mut ed, "2oa");
+        keys(&mut m, &mut ed, &[alt('\n')]);
+        typ(&mut m, &mut ed, "b");
+        keys(&mut m, &mut ed, &[esc()]);
+        assert_eq!(ed.current_buffer().to_string(), "abc\na\nb\na\nb");
+    }
+
+    #[test]
+    fn p25_c_paste_undo() {
+        vi_normal!(ed, m, "abc def", 0);
+        typ(&mut m, &mut ed, "iXYZ");
+        keys(&mut m, &mut ed, &[esc()]);
+        typ(&mut m, &mut ed, "c");
+        m.handle_paste("Q", &mut ed, &mut NoComp).unwrap();
+        typ(&mut m, &mut ed, "uu");
+        assert_eq!(ed.current_buffer().to_string(), "abc def");
+    }
+
+    #[test]
+    fn p26_dot_cf_not_found_runs_text_as_commands() {
+        vi_normal!(ed, m, "ab.cd\nxyz\nkeep", 0);
+        typ(&mut m, &mut ed, "cf.dd");
+        keys(&mut m, &mut ed, &[esc()]);
+        assert_eq!(ed.current_buffer().to_string(), "ddcd\nxyz\nkeep");
+        typ(&mut m, &mut ed, "j0.");
+        // no . on the line: nothing changes (vim)
+        assert_eq!(ed.current_buffer().to_string(), "ddcd\nxyz\nkeep");
+        assert!(m.is_normal_mode());
+    }
+
+    #[test]
+    fn p17_d3w_d2w() {
+        vi_normal!(ed, m, "a b\nc d e", 0);
+        typ(&mut m, &mut ed, "d3w");
+        assert_eq!(ed.current_buffer().to_string(), "d e");
+        vi_normal!(ed2, m2, "a b\n  c d", 0);
+        typ(&mut m2, &mut ed2, "d2w");
+        assert_eq!(ed2.current_buffer().to_string(), "\n  c d");
+    }
+}

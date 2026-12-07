@@ -181,13 +181,16 @@ Commands now work on the line the cursor is on in a buffer with newlines
   the line, the cursor does not rest on a newline in normal mode.  `dd`/`yy`
   then `p`/`P` put the line on a line of its own.  Added `o`, `O` and `J`
   (with counts, `3J` is undone in one step).  Enter while a command is
-  pending (`d`, `f`...) ends it, `r` Enter splits the line.
+  pending (`d`, `f`...) ends it, `r` Enter splits the line (Alt-Enter
+  too).
 - Up on the first line (Down on the last) with no history entry to move to
   keeps the cursor and the edits of a history entry.
 - Vi: `.` did not repeat `dd` or `cc` (it repeated the command before) and
   `.` after `C` stayed in insert mode.  `dw`, `cw` and `yw` on the last word
   of a line included the newline (joining the lines), `df`/`dt` with a char
-  that is not found deleted the char under the cursor.
+  that is not found deleted the char under the cursor.  An aborted `c`
+  (`c<Esc>`) left its undo group open (the next undo removed only part of
+  the insert before it) and cleared what `.` repeats.
 
 ### History file format
 
