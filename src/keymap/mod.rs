@@ -62,6 +62,12 @@ pub trait KeyMap {
                 editor.skip_completions_hint();
             }
             (KeyCode::Char('\t'), None) => editor.complete(handler)?,
+            // Alt-Enter inserts a newline (at the cursor) without ending the
+            // line.
+            (KeyCode::Char('\n'), Some(KeyMod::Alt)) => {
+                editor.insert_newline()?;
+                self.after_newline(editor);
+            }
             (KeyCode::Char('\n'), None) => match editor.enter()? {
                 Enter::Done => done = true,
                 Enter::NewlineInserted => self.after_newline(editor),

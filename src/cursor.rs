@@ -256,12 +256,14 @@ impl<'a> Cursor<'a> {
             self.curr_grapheme = buf_num_chars;
         }
 
-        // Can't move past the last character in vi normal mode (an empty last
-        // line has no character to move to).
+        // Can't move past the last character of a line in vi normal mode (an
+        // empty line has no character to move to).
+        let is_newline = |g: Option<&str>| matches!(g, Some("\n" | "\r\n"));
         if self.no_eol
             && self.curr_grapheme != 0
-            && self.curr_grapheme == buf_num_chars
-            && buf.grapheme_before(self.curr_grapheme) != Some("\n")
+            && (self.curr_grapheme == buf_num_chars
+                || is_newline(buf.grapheme_after(self.curr_grapheme)))
+            && !is_newline(buf.grapheme_before(self.curr_grapheme))
         {
             self.curr_grapheme -= 1;
         }

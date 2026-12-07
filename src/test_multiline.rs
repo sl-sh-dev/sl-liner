@@ -525,3 +525,250 @@ fn color_closure_sees_whole_buffer() {
     assert!(last.contains("[ab]\r\n"), "{last:?}");
     assert!(last.contains("[cd]e\r\n"), "{last:?}");
 }
+
+fn key(code: KeyCode) -> Key {
+    Key::new(code)
+}
+
+#[test]
+fn emacs_line_start_end() {
+    editor!(ed, NO_HISTORY);
+    let mut m = keymap::Emacs::new();
+    ed.insert_str_after_cursor("abc\ndefg\nhi").unwrap();
+    keys(&mut m, &mut ed, &[ctrl('a')]);
+    assert_eq!(ed.cursor(), 9);
+    keys(&mut m, &mut ed, &[ctrl('e')]);
+    assert_eq!(ed.cursor(), 11);
+    keys(&mut m, &mut ed, &[ctrl('p'), ctrl('a')]);
+    assert_eq!(ed.cursor(), 4);
+    keys(&mut m, &mut ed, &[key(KeyCode::End)]);
+    assert_eq!(ed.cursor(), 8);
+    keys(&mut m, &mut ed, &[key(KeyCode::Home)]);
+    assert_eq!(ed.cursor(), 4);
+}
+
+#[test]
+fn emacs_up_down_lines_then_history() {
+    editor!(ed, ["abc\ndefXYZ"]);
+    let mut m = keymap::Emacs::new();
+    ed.insert_str_after_cursor("abc\ndef").unwrap();
+    // Up keeps the column.
+    keys(&mut m, &mut ed, &[ctrl('b'), key(KeyCode::Up)]);
+    assert_eq!(state(&ed), ("abc\ndef".into(), 2));
+    // Down to the same column.
+    keys(&mut m, &mut ed, &[key(KeyCode::Down)]);
+    assert_eq!(state(&ed), ("abc\ndef".into(), 6));
+    // Down on the last line: no newer history, unchanged.
+    keys(&mut m, &mut ed, &[ctrl('n')]);
+    assert_eq!(ed.current_buffer().to_string(), "abc\ndef");
+    // Up on the first line goes to history.
+    keys(&mut m, &mut ed, &[ctrl('p'), ctrl('p')]);
+    assert_eq!(state(&ed), ("abc\ndefXYZ".into(), 10));
+    // Up in the history item moves a line, Down back to its last line and
+    // then to the new buffer.
+    keys(&mut m, &mut ed, &[ctrl('p')]);
+    assert_eq!(state(&ed), ("abc\ndefXYZ".into(), 3));
+    keys(&mut m, &mut ed, &[ctrl('n')]);
+    assert_eq!(state(&ed), ("abc\ndefXYZ".into(), 7));
+    keys(&mut m, &mut ed, &[ctrl('n')]);
+    assert_eq!(state(&ed), ("abc\ndef".into(), 7));
+}
+
+#[test]
+fn up_down_column_by_width() {
+    // The column is the display column (a wide char is two).
+    editor!(ed, NO_HISTORY);
+    let mut m = keymap::Emacs::new();
+    ed.insert_str_after_cursor("漢字x\nabcdef").unwrap();
+    // Col 3 is in the middle of 字, stop before it.
+    ed.move_cursor_to(7).unwrap();
+    keys(&mut m, &mut ed, &[key(KeyCode::Up)]);
+    assert_eq!(ed.cursor(), 1);
+    ed.move_cursor_to(8).unwrap();
+    keys(&mut m, &mut ed, &[key(KeyCode::Up)]);
+    assert_eq!(ed.cursor(), 2);
+}
+
+#[test]
+fn emacs_kill_line() {
+    editor!(ed, NO_HISTORY);
+    let mut m = keymap::Emacs::new();
+    ed.insert_str_after_cursor("abc\ndef\nghi").unwrap();
+    ed.move_cursor_to(5).unwrap();
+    keys(&mut m, &mut ed, &[ctrl('k')]);
+    assert_eq!(state(&ed), ("abc\nd\nghi".into(), 5));
+    // At the end of the line kill the newline.
+    keys(&mut m, &mut ed, &[ctrl('k')]);
+    assert_eq!(state(&ed), ("abc\ndghi".into(), 5));
+    keys(&mut m, &mut ed, &[ctrl('u')]);
+    assert_eq!(state(&ed), ("abc\nghi".into(), 4));
+    // At the start of the line kill the newline before it.
+    keys(&mut m, &mut ed, &[ctrl('u')]);
+    assert_eq!(state(&ed), ("abcghi".into(), 3));
+}
+
+#[test]
+fn emacs_enter_mid_buffer() {
+    editor!(ed, NO_HISTORY);
+    let mut m = keymap::Emacs::new();
+    typ(&mut m, &mut ed, "a b \\");
+    keys(&mut m, &mut ed, &[ctrl('a'), ctrl('f'), ctrl('f')]);
+    // Not complete (ends with \), newline at the cursor.
+    assert!(!keys(&mut m, &mut ed, &[enter()]));
+    assert_eq!(state(&ed), ("a \nb \\".into(), 3));
+    // Complete, Enter anywhere submits all of it.
+    keys(
+        &mut m,
+        &mut ed,
+        &[ctrl('e'), key(KeyCode::Backspace), ctrl('p')],
+    );
+    assert!(keys(&mut m, &mut ed, &[enter()]));
+    assert_eq!(ed.current_buffer().to_string(), "a \nb ");
+}
+
+#[test]
+fn alt_enter_inserts_newline() {
+    for vi in [false, true] {
+        editor!(ed, NO_HISTORY);
+        let mut emacs = keymap::Emacs::new();
+        let mut vim = keymap::Vi::new();
+        let m: &mut dyn FnMut(&mut Editor, &[Key]) -> bool = if vi {
+            vim.init(&mut ed);
+            &mut |ed, ks| keys(&mut vim, ed, ks)
+        } else {
+            &mut |ed, ks| keys(&mut emacs, ed, ks)
+        };
+        for c in "abc".chars() {
+            m(&mut ed, &[k(c)]);
+        }
+        assert!(!m(&mut ed, &[key(KeyCode::Left), alt('\n')]));
+        assert_eq!(state(&ed), ("ab\nc".into(), 3), "vi: {vi}");
+        assert!(m(&mut ed, &[enter()]), "vi: {vi}");
+    }
+}
+
+/// A vi editor in normal mode with text, cursor at pos.
+macro_rules! vi_normal {
+    ($ed:ident, $m:ident, $text:expr, $pos:expr) => {
+        editor!($ed, NO_HISTORY);
+        let mut $m = keymap::Vi::new();
+        $m.init(&mut $ed);
+        $ed.insert_str_after_cursor($text).unwrap();
+        keys(&mut $m, &mut $ed, &[esc()]);
+        $ed.move_cursor_to($pos).unwrap();
+    };
+}
+
+#[test]
+fn vi_line_motions() {
+    vi_normal!(ed, m, "abc\n  def\nghi", 12);
+    typ(&mut m, &mut ed, "0");
+    assert_eq!(ed.cursor(), 10);
+    typ(&mut m, &mut ed, "k");
+    assert_eq!(ed.cursor(), 4);
+    typ(&mut m, &mut ed, "^");
+    assert_eq!(ed.cursor(), 6);
+    typ(&mut m, &mut ed, "$");
+    assert_eq!(ed.cursor(), 8);
+    // Col 4 is past the end of ghi, on its last char.
+    typ(&mut m, &mut ed, "j");
+    assert_eq!(ed.cursor(), 12);
+    typ(&mut m, &mut ed, "kk");
+    assert_eq!(ed.cursor(), 2);
+    // l and x stop at the end of the line.
+    typ(&mut m, &mut ed, "l");
+    assert_eq!(ed.cursor(), 2);
+    typ(&mut m, &mut ed, "h5x");
+    assert_eq!(state(&ed), ("a\n  def\nghi".into(), 0));
+    // f does not look past the line.
+    typ(&mut m, &mut ed, "fd");
+    assert_eq!(ed.cursor(), 0);
+}
+
+#[test]
+fn vi_line_edits() {
+    vi_normal!(ed, m, "abc\n  def\nghi", 7);
+    typ(&mut m, &mut ed, "D");
+    assert_eq!(state(&ed), ("abc\n  d\nghi".into(), 6));
+    typ(&mut m, &mut ed, "Cx");
+    keys(&mut m, &mut ed, &[esc()]);
+    assert_eq!(ed.current_buffer().to_string(), "abc\n  x\nghi");
+    typ(&mut m, &mut ed, "A!");
+    keys(&mut m, &mut ed, &[esc()]);
+    typ(&mut m, &mut ed, "I-");
+    keys(&mut m, &mut ed, &[esc()]);
+    assert_eq!(ed.current_buffer().to_string(), "abc\n  -x!\nghi");
+    // cc keeps the line.
+    typ(&mut m, &mut ed, "ccy");
+    keys(&mut m, &mut ed, &[esc()]);
+    assert_eq!(ed.current_buffer().to_string(), "abc\ny\nghi");
+    // dd deletes the line, p puts it below the line.
+    typ(&mut m, &mut ed, "dd");
+    assert_eq!(state(&ed), ("abc\nghi".into(), 4));
+    typ(&mut m, &mut ed, "p");
+    assert_eq!(state(&ed), ("abc\nghi\ny".into(), 8));
+    // yy and P above.
+    typ(&mut m, &mut ed, "kyyP");
+    assert_eq!(state(&ed), ("abc\nghi\nghi\ny".into(), 4));
+    // dd on the last line deletes the newline before it.
+    typ(&mut m, &mut ed, "jjdd");
+    assert_eq!(state(&ed), ("abc\nghi\nghi".into(), 8));
+    // A yank in the line is not linewise.
+    typ(&mut m, &mut ed, "0ywP");
+    assert_eq!(ed.current_buffer().to_string(), "abc\nghi\nghighi");
+    typ(&mut m, &mut ed, "u");
+    assert_eq!(ed.current_buffer().to_string(), "abc\nghi\nghi");
+}
+
+#[test]
+fn vi_open_and_join() {
+    vi_normal!(ed, m, "abc\ndef", 6);
+    typ(&mut m, &mut ed, "ox");
+    keys(&mut m, &mut ed, &[esc()]);
+    assert_eq!(ed.current_buffer().to_string(), "abc\ndef\nx");
+    typ(&mut m, &mut ed, "kOy");
+    keys(&mut m, &mut ed, &[esc()]);
+    assert_eq!(state(&ed), ("abc\ny\ndef\nx".into(), 4));
+    typ(&mut m, &mut ed, "J");
+    assert_eq!(state(&ed), ("abc\ny def\nx".into(), 5));
+    typ(&mut m, &mut ed, "k3J");
+    assert_eq!(ed.current_buffer().to_string(), "abc y def x");
+    typ(&mut m, &mut ed, "u");
+    assert_eq!(ed.current_buffer().to_string(), "abc y def\nx");
+}
+
+#[test]
+fn vi_open_repeat() {
+    vi_normal!(ed, m, "abc", 2);
+    typ(&mut m, &mut ed, "ox");
+    keys(&mut m, &mut ed, &[esc()]);
+    // o is repeated with its newline.
+    typ(&mut m, &mut ed, ".");
+    assert_eq!(ed.current_buffer().to_string(), "abc\nx\nx");
+    typ(&mut m, &mut ed, "kkO");
+    keys(&mut m, &mut ed, &[esc()]);
+    assert_eq!(ed.current_buffer().to_string(), "\nabc\nx\nx");
+}
+
+#[test]
+fn vi_insert_enter_mid_buffer() {
+    vi_normal!(ed, m, "a b \\", 2);
+    typ(&mut m, &mut ed, "i");
+    assert!(!keys(&mut m, &mut ed, &[enter()]));
+    assert_eq!(state(&ed), ("a \nb \\".into(), 3));
+}
+
+#[test]
+fn vi_append_on_empty_line() {
+    vi_normal!(ed, m, "abc\n\ndef", 4);
+    typ(&mut m, &mut ed, "ax");
+    assert_eq!(ed.current_buffer().to_string(), "abc\nx\ndef");
+}
+
+#[test]
+fn vi_put_after_other_yank_is_not_linewise() {
+    // ye yanks the same text as the yy line, not put as a line.
+    vi_normal!(ed, m, "abc\nx", 0);
+    typ(&mut m, &mut ed, "yyyeP");
+    assert_eq!(ed.current_buffer().to_string(), "abcabc\nx");
+}

@@ -151,6 +151,26 @@ where it was buggy (noted below).
 - `GraphemeIter` returned the first grapheme for an empty range at the start
   of a non-empty buffer and could panic on an inverted range.
 
+### Multi-line editing
+
+Commands now work on the line the cursor is on in a buffer with newlines
+(single line buffers work as before):
+
+- Ctrl-A, Ctrl-E, Home and End go to the start or end of the line, Ctrl-K and
+  Ctrl-U delete to the end or start of the line (at the end or start of a
+  line they delete the newline, joining the lines).
+- Up, Down, Ctrl-P, Ctrl-N and vi `j`/`k` move to the previous or next line
+  (same display column), on the first or last line they move in history as
+  before.
+- Enter evaluates the whole buffer if the editor rules say so (wherever the
+  cursor is), otherwise it inserts the newline at the cursor (was always at
+  the end of the buffer).  In vi normal mode it still adds a line to the end.
+  Alt-Enter always inserts a newline at the cursor.
+- Vi: `0`, `^` (first non-blank), `$`, `I` (first non-blank), `A`, `D`, `C`,
+  `dd`, `cc`, `yy`, `h`, `l`, `x`, `s`, `r`, `~` and `f`/`t`/`F`/`T` work in
+  the line, the cursor does not rest on a newline in normal mode.  `dd`/`yy`
+  then `p`/`P` put the line on a line of its own.  Added `o`, `O` and `J`.
+
 ### History file format
 
 Entries that contain newlines or carriage returns or start with `#` are
@@ -178,6 +198,13 @@ as several entries, as before).  Existing history files are read as before.
 - `Buffer::append_buffer()` appends the rest of the other buffer by bytes when
   it starts with this buffer, `Buffer::copy_buffer()` keeps the register.
 - `EmptyCompleter` is a unit struct.
+- `Editor::move_cursor_to_start_of_line()`, `move_cursor_to_end_of_line()`,
+  `move_up()` and `move_down()` work on the current line of a multi-line
+  buffer.  Added `Editor::line_start()`, `line_end()`,
+  `move_cursor_to_first_non_blank()`, `move_cursor_to_start_of_buffer()`,
+  `move_cursor_to_end_of_buffer()`, `delete_to_start_of_line()`,
+  `delete_to_end_of_line()`, `kill_line()`, `backward_kill_line()`,
+  `insert_newline()` and `Buffer::register()`.
 
 ### Other
 
@@ -186,7 +213,7 @@ as several entries, as before).  Existing history files are read as before.
 - The example no longer needs `regex`, its vi mode shows the `jk` esc sequence.
 - GitHub Actions now runs fmt, clippy, docs, an MSRV check and tests on Linux,
   macOS and Windows.
-- Many more tests (about 330, up from 258).
+- Many more tests (about 360, up from 258).
 
 ## 0.7.0 and earlier
 

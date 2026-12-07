@@ -46,12 +46,12 @@ impl Emacs {
             'd' => ed.delete_after_cursor(),
             'p' => ed.move_up(),
             'n' => ed.move_down(),
-            'u' => ed.delete_all_before_cursor(),
-            'k' => ed.delete_all_after_cursor(),
+            'u' => ed.backward_kill_line(),
+            'k' => ed.kill_line(),
             'w' => ed.delete_word_before_cursor(true),
             'x' => {
                 if ed.undo().is_some() {
-                    ed.move_cursor_to_end_of_line()
+                    ed.move_cursor_to_end_of_buffer()
                 } else {
                     ed.display_term()
                 }

@@ -367,6 +367,11 @@ impl Buffer {
 
     /// Remove graphemes start..end without changing the register (it is still
     /// recorded for undo).  Returns the number of graphemes removed.
+    /// The register (deleted or yanked text that paste inserts).
+    pub fn register(&self) -> Option<&str> {
+        self.register.as_deref()
+    }
+
     pub fn remove_keep_register(&mut self, start: usize, end: usize) -> usize {
         let orig_len = self.num_graphemes();
         self.remove_raw(start, end, RemoveMode::RecordedKeepRegister);

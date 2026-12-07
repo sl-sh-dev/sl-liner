@@ -10,6 +10,11 @@ use crate::{Buffer, Cursor};
 use crate::{Completer, EditorRules, Terminal, util};
 use crate::{History, Metrics};
 
+/// Is g a newline (ends a line of a multi-line buffer)?
+fn is_newline(g: Option<&str>) -> bool {
+    matches!(g, Some("\n" | "\r\n"))
+}
+
 /// What the enter key did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Enter {
@@ -139,7 +144,7 @@ impl<'a> Editor<'a> {
         };
 
         if !ed.new_buf.is_empty() {
-            ed.move_cursor_to_end_of_line()?;
+            ed.move_cursor_to_end_of_buffer()?;
         } else {
             ed.display_term()?;
         }
@@ -266,9 +271,16 @@ impl<'a> Editor<'a> {
             self.finish_line()?;
             Ok(Enter::Done)
         } else {
-            let pos = buf.num_graphemes();
-            buf.insert_str(pos, "\n");
-            self.cursor.move_cursor_to_end_of_line(buf);
+            if self.cursor.no_eol {
+                // Vi normal mode, the cursor is on a char (not typing): add a
+                // line to the end.
+                self.cursor.move_cursor_to_end_of_line(buf);
+                self.cursor.insert_str_after_cursor(buf, "\n");
+            } else {
+                // At the cursor, a line can be added in the middle of the
+                // buffer.
+                self.cursor.insert_str_after_cursor(buf, "\n");
+            }
             self.display_term()?;
             Ok(Enter::NewlineInserted)
         }
@@ -383,7 +395,7 @@ impl<'a> Editor<'a> {
     pub fn revert(&mut self) -> io::Result<bool> {
         let did = cur_buf_mut!(self).revert();
         if did {
-            self.move_cursor_to_end_of_line()?;
+            self.move_cursor_to_end_of_buffer()?;
         } else {
             self.display_term()?;
         }
@@ -513,10 +525,14 @@ impl<'a> Editor<'a> {
         self.display_term()
     }
 
-    /// Move up (backwards) in history.
+    /// Move to the previous line of a multi-line buffer, on the first line
+    /// move up (backwards) in history.
     pub fn move_up(&mut self) -> io::Result<()> {
         if self.is_search() {
             self.search(false)
+        } else if self.line_start() > 0 {
+            let start = self.line_start_of(self.line_start() - 1);
+            self.move_to_column_in_line(start)
         } else {
             self.hist_buf_valid = false;
             self.freshen_history();
@@ -549,14 +565,19 @@ impl<'a> Editor<'a> {
             }
             self.hist_buf_valid = false;
             cur_buf_mut!(self);
-            self.move_cursor_to_end_of_line()
+            self.move_cursor_to_end_of_buffer()
         }
     }
 
-    /// Move down (forwards) in history, or to the new buffer if we reach the end of history.
+    /// Move to the next line of a multi-line buffer, on the last line move
+    /// down (forwards) in history, or to the new buffer if we reach the end of
+    /// history.
     pub fn move_down(&mut self) -> io::Result<()> {
         if self.is_search() {
             self.search(true)
+        } else if self.line_end() < cur_buf!(self).num_graphemes() {
+            let start = self.line_end() + 1;
+            self.move_to_column_in_line(start)
         } else {
             self.hist_buf_valid = false;
             if self.new_buf.num_graphemes() > 0 {
@@ -579,7 +600,7 @@ impl<'a> Editor<'a> {
             }
             self.hist_buf_valid = false;
             cur_buf_mut!(self);
-            self.move_cursor_to_end_of_line()
+            self.move_cursor_to_end_of_buffer()
         }
     }
 
@@ -594,7 +615,7 @@ impl<'a> Editor<'a> {
             self.cur_history_loc = Some(0);
             self.hist_buf_valid = false;
             cur_buf_mut!(self);
-            self.move_cursor_to_end_of_line()
+            self.move_cursor_to_end_of_buffer()
         }
     }
 
@@ -604,7 +625,7 @@ impl<'a> Editor<'a> {
         if self.cur_history_loc.is_some() {
             self.cur_history_loc = None;
             self.hist_buf_valid = false;
-            self.move_cursor_to_end_of_line()
+            self.move_cursor_to_end_of_buffer()
         } else {
             self.display_term()
         }
@@ -766,16 +787,140 @@ impl<'a> Editor<'a> {
         self.display_term()
     }
 
-    /// Moves the cursor to the start of the line.
+    /// Start (grapheme index) of the line containing idx (lines of a
+    /// multi-line buffer).
+    fn line_start_of(&self, idx: usize) -> usize {
+        let buf = cur_buf!(self);
+        let mut i = idx.min(buf.num_graphemes());
+        while i > 0 && !is_newline(buf.grapheme_before(i)) {
+            i -= 1;
+        }
+        i
+    }
+
+    /// End of the line containing idx: the index of its newline or the end of
+    /// the buffer.
+    fn line_end_of(&self, idx: usize) -> usize {
+        let buf = cur_buf!(self);
+        let len = buf.num_graphemes();
+        let mut i = idx.min(len);
+        while i < len && !is_newline(buf.grapheme_after(i)) {
+            i += 1;
+        }
+        i
+    }
+
+    /// Start (grapheme index) of the line the cursor is on (lines of a
+    /// multi-line buffer).
+    pub fn line_start(&self) -> usize {
+        self.line_start_of(self.cursor.curr_grapheme())
+    }
+
+    /// End of the line the cursor is on: the index of its newline or the end
+    /// of the buffer.
+    pub fn line_end(&self) -> usize {
+        self.line_end_of(self.cursor.curr_grapheme())
+    }
+
+    /// Move to the line starting at start, to the same display column as the
+    /// cursor (or the end of the line if it is shorter).
+    fn move_to_column_in_line(&mut self, start: usize) -> io::Result<()> {
+        let buf = cur_buf!(self);
+        let col = util::text_width(buf.range(self.line_start(), self.cursor.curr_grapheme()));
+        let end = self.line_end_of(start);
+        let mut pos = start;
+        let mut width = 0;
+        for g in buf.range_graphemes(start, end) {
+            let gw = util::text_width(g);
+            if width + gw > col {
+                break;
+            }
+            width += gw;
+            pos += 1;
+        }
+        self.cursor.move_cursor_to(buf, pos);
+        self.display_term()
+    }
+
+    /// Moves the cursor to the start of the line (of a multi-line buffer).
     pub fn move_cursor_to_start_of_line(&mut self) -> io::Result<()> {
+        let start = self.line_start();
+        self.cursor.move_cursor_to(cur_buf!(self), start);
+        self.display_term()
+    }
+
+    /// Moves the cursor to the first non-blank char of the line.
+    pub fn move_cursor_to_first_non_blank(&mut self) -> io::Result<()> {
+        let buf = cur_buf!(self);
+        let (start, end) = (self.line_start(), self.line_end());
+        let blanks = buf
+            .range_graphemes(start, end)
+            .take_while(|g| *g == " " || *g == "\t")
+            .count();
+        self.cursor.move_cursor_to(buf, start + blanks);
+        self.display_term()
+    }
+
+    /// Moves the cursor to the end of the line (of a multi-line buffer), in
+    /// vi normal mode to the last char of the line.
+    pub fn move_cursor_to_end_of_line(&mut self) -> io::Result<()> {
+        let (start, mut end) = (self.line_start(), self.line_end());
+        if self.cursor.no_eol && end > start {
+            end -= 1;
+        }
+        self.cursor.move_cursor_to(cur_buf!(self), end);
+        self.display_term()
+    }
+
+    /// Moves the cursor to the start of the buffer.
+    pub fn move_cursor_to_start_of_buffer(&mut self) -> io::Result<()> {
         self.cursor.move_cursor_to(cur_buf!(self), 0);
         self.display_term()
     }
 
-    /// Moves the cursor to the end of the line.
-    pub fn move_cursor_to_end_of_line(&mut self) -> io::Result<()> {
+    /// Moves the cursor to the end of the buffer.
+    pub fn move_cursor_to_end_of_buffer(&mut self) -> io::Result<()> {
         self.cursor.move_cursor_to_end_of_line(cur_buf!(self));
         self.display_term()
+    }
+
+    /// Deletes from the cursor to the end of the line (not the newline).
+    pub fn delete_to_end_of_line(&mut self) -> io::Result<()> {
+        let end = self.line_end();
+        self.delete_until(end)
+    }
+
+    /// Deletes from the start of the line to the cursor.
+    pub fn delete_to_start_of_line(&mut self) -> io::Result<()> {
+        let start = self.line_start();
+        self.delete_until(start)
+    }
+
+    /// Kill (delete) to the end of the line, at the end of a line delete the
+    /// newline (joins the next line).
+    pub fn kill_line(&mut self) -> io::Result<()> {
+        let end = self.line_end();
+        if end == self.cursor.curr_grapheme() && end < cur_buf!(self).num_graphemes() {
+            self.delete_until(end + 1)
+        } else {
+            self.delete_until(end)
+        }
+    }
+
+    /// Kill (delete) to the start of the line, at the start of a line delete
+    /// the newline before it (joins the previous line).
+    pub fn backward_kill_line(&mut self) -> io::Result<()> {
+        let start = self.line_start();
+        if start == self.cursor.curr_grapheme() && start > 0 {
+            self.delete_until(start - 1)
+        } else {
+            self.delete_until(start)
+        }
+    }
+
+    /// Insert a newline at the cursor (does not end the line).
+    pub fn insert_newline(&mut self) -> io::Result<()> {
+        self.insert_after_cursor('\n')
     }
 
     pub fn curr_char(&self) -> Option<&str> {
@@ -822,7 +967,7 @@ impl<'a> Editor<'a> {
             }
         }
         self.clear_search();
-        self.move_cursor_to_end_of_line()
+        self.move_cursor_to_end_of_buffer()
     }
 
     /// Returns current auto suggestion, for history search this is the current match if not

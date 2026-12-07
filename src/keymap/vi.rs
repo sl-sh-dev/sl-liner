@@ -424,6 +424,9 @@ pub struct Vi {
     esc_sequence_start: Option<Instant>,
     // Replaying keys (repeat or a count), not typed.
     replaying: bool,
+    // The text of a whole line yanked or deleted (yy, dd), paste puts it on a
+    // line of its own while it is still in the register.
+    linewise_register: Option<String>,
     keyword_rule: Box<dyn ViKeywordRule>,
     normal_prompt_prefix: Option<String>,
     normal_prompt_suffix: Option<String>,
@@ -448,6 +451,7 @@ impl Default for Vi {
             esc_sequence: None,
             esc_sequence_start: None,
             replaying: false,
+            linewise_register: None,
             keyword_rule: Box::new(DefaultViKeywordRule::new()),
             normal_prompt_prefix: None,
             normal_prompt_suffix: None,
@@ -638,17 +642,81 @@ impl Vi {
         }
     }
 
-    /// Get the current count or the number of remaining chars in the buffer.
+    /// Get the current count or the number of chars before the cursor on the
+    /// line.
     fn move_count_left<'a>(&self, ed: &Editor<'a>) -> usize {
-        cmp::min(ed.cursor(), self.move_count())
+        cmp::min(ed.cursor() - ed.line_start(), self.move_count())
     }
 
-    /// Get the current count or the number of remaining chars in the buffer.
+    /// Get the current count or the number of remaining chars on the line.
     fn move_count_right<'a>(&self, ed: &Editor<'a>) -> usize {
-        cmp::min(
-            ed.current_buffer().num_graphemes() - ed.cursor(),
-            self.move_count(),
-        )
+        cmp::min(ed.line_end() - ed.cursor(), self.move_count())
+    }
+
+    /// Put the linewise register (yy, dd) on new lines after (below) or
+    /// before (above) the line, false if the register is not linewise.
+    fn put_lines<'a>(
+        &mut self,
+        ed: &mut Editor<'a>,
+        after: bool,
+        count: usize,
+    ) -> io::Result<bool> {
+        let Some(text) = self.linewise_register.clone() else {
+            return Ok(false);
+        };
+        if ed.current_buffer().register() != Some(text.as_str()) {
+            self.linewise_register = None;
+            return Ok(false);
+        }
+        let lines = vec![text; count.max(1)].join("\n");
+        let start = if after {
+            let end = ed.line_end();
+            ed.current_buffer_mut()
+                .insert_str(end, &format!("\n{lines}"));
+            end + 1
+        } else {
+            let start = ed.line_start();
+            ed.current_buffer_mut()
+                .insert_str(start, &format!("{lines}\n"));
+            start
+        };
+        ed.move_cursor_to(start)?;
+        ed.move_cursor_to_first_non_blank()?;
+        Ok(true)
+    }
+
+    /// Join the line with the next count lines (J), the newline and the
+    /// indentation of the next line become one space.
+    fn join_lines<'a>(&mut self, ed: &mut Editor<'a>, count: usize) -> io::Result<()> {
+        let mut joined_at = None;
+        for _ in 0..count.max(1) {
+            let end = ed.line_end();
+            let buf = ed.current_buffer();
+            let len = buf.num_graphemes();
+            if end >= len {
+                break;
+            }
+            let mut next = end + 1;
+            while matches!(buf.grapheme_after(next), Some(" " | "\t")) {
+                next += 1;
+            }
+            let space = end > ed.line_start()
+                && buf.grapheme_before(end) != Some(" ")
+                && next < len
+                && !matches!(buf.grapheme_after(next), Some("\n" | "\r\n" | ")"));
+            let buf = ed.current_buffer_mut();
+            buf.start_undo_group();
+            buf.remove_keep_register(end, next);
+            if space {
+                buf.insert_str(end, " ");
+            }
+            buf.end_undo_group();
+            joined_at = Some(end);
+        }
+        match joined_at {
+            Some(pos) => ed.move_cursor_to(pos),
+            None => Ok(()),
+        }
     }
 
     fn repeat<'a>(&mut self, ed: &mut Editor<'a>) -> io::Result<()> {
@@ -857,7 +925,12 @@ impl Vi {
                     KeyCode::Char('a') => {
                         self.last_insert = Some(key);
                         self.set_mode(Insert, ed)?;
-                        ed.move_cursor_right(1)
+                        // not past the newline of an empty line
+                        if ed.cursor() < ed.line_end() {
+                            ed.move_cursor_right(1)
+                        } else {
+                            Ok(())
+                        }
                     }
                     KeyCode::Char('A') => {
                         self.last_insert = Some(key);
@@ -867,7 +940,34 @@ impl Vi {
                     KeyCode::Char('I') => {
                         self.last_insert = Some(key);
                         self.set_mode(Insert, ed)?;
-                        ed.move_cursor_to_start_of_line()
+                        ed.move_cursor_to_first_non_blank()
+                    }
+                    KeyCode::Char('o') => {
+                        // open a line below
+                        self.last_insert = Some(key);
+                        self.set_mode(Insert, ed)?;
+                        let end = ed.line_end();
+                        ed.move_cursor_to(end)?;
+                        ed.insert_newline()
+                    }
+                    KeyCode::Char('O') => {
+                        // open a line above
+                        self.last_insert = Some(key);
+                        self.set_mode(Insert, ed)?;
+                        let start = ed.line_start();
+                        ed.move_cursor_to(start)?;
+                        ed.insert_newline()?;
+                        ed.move_cursor_left(1)
+                    }
+                    KeyCode::Char('J') => {
+                        // update the last command state
+                        self.last_insert = None;
+                        self.last_command.clear();
+                        self.last_command.push(key);
+                        self.last_count = self.count;
+                        let count = self.move_count().saturating_sub(1).max(1);
+                        self.count = 0;
+                        self.join_lines(ed, count)
                     }
                     KeyCode::Char('s') => {
                         self.last_insert = Some(key);
@@ -881,6 +981,8 @@ impl Vi {
                     KeyCode::Char('r') => self.set_mode(Mode::Replace, ed),
                     KeyCode::Char('d') | KeyCode::Char('c') | KeyCode::Char('y') => {
                         self.current_command.clear();
+                        // dd, cc and yy set it again
+                        self.linewise_register = None;
 
                         if (key.code == KeyCode::Char('d')) | (key.code == KeyCode::Char('y')) {
                             // handle special 'd'  & 'y' key stuff
@@ -911,7 +1013,7 @@ impl Vi {
                         self.count = 0;
                         self.last_count = 0;
 
-                        ed.delete_all_after_cursor()
+                        ed.delete_to_end_of_line()
                     }
                     KeyCode::Char('C') => {
                         // update the last command state
@@ -922,7 +1024,7 @@ impl Vi {
                         self.last_count = 0;
 
                         self.set_mode_preserve_last(Insert, ed)?;
-                        ed.delete_all_after_cursor()
+                        ed.delete_to_end_of_line()
                     }
                     KeyCode::Char('.') => {
                         // repeat the last command
@@ -1004,7 +1106,7 @@ impl Vi {
                         Ok(())
                     }
                     KeyCode::Char('^') => {
-                        ed.move_cursor_to_start_of_line()?;
+                        ed.move_cursor_to_first_non_blank()?;
                         self.pop_mode_after_movement(Exclusive, ed)
                     }
                     KeyCode::Char('$') => {
@@ -1052,12 +1154,20 @@ impl Vi {
                     KeyCode::Char('p') => {
                         let count = self.move_count();
                         self.count = 0;
-                        ed.paste(true, count)
+                        if self.put_lines(ed, true, count)? {
+                            Ok(())
+                        } else {
+                            ed.paste(true, count)
+                        }
                     }
                     KeyCode::Char('P') => {
                         let count = self.move_count();
                         self.count = 0;
-                        ed.paste(false, count)
+                        if self.put_lines(ed, false, count)? {
+                            Ok(())
+                        } else {
+                            ed.paste(false, count)
+                        }
                     }
                     _ => self.handle_key_common(key, ed),
                 }
@@ -1194,14 +1304,32 @@ impl Vi {
                 // last command here anyway ¯\_(ツ)_/¯
                 self.current_command.push(key);
 
-                // delete or yank the whole line
+                // delete, change or yank the whole line (of a multi-line
+                // buffer), the register is the line (linewise)
                 self.count = 0;
                 self.secondary_count = 0;
-                ed.move_cursor_to_start_of_line()?;
-                if key.code == KeyCode::Char('y') {
-                    ed.yank_all_after_cursor()?;
-                } else {
-                    ed.delete_all_after_cursor()?;
+                let (start, end) = (ed.line_start(), ed.line_end());
+                ed.move_cursor_to(start)?;
+                ed.yank_until(end)?;
+                self.linewise_register = Some(ed.current_buffer().range(start, end).to_string());
+                match key.code {
+                    KeyCode::Char('y') => {}
+                    // keep the (now empty) line
+                    KeyCode::Char('c') => ed.delete_until_keep_register(end)?,
+                    _ => {
+                        // the line and a newline
+                        let len = ed.current_buffer().num_graphemes();
+                        if end < len {
+                            ed.delete_until_keep_register(end + 1)?;
+                        } else if start > 0 {
+                            ed.move_cursor_to(start - 1)?;
+                            ed.delete_until_keep_register(end)?;
+                            ed.move_cursor_to_start_of_line()?;
+                        } else {
+                            ed.delete_until_keep_register(end)?;
+                        }
+                        ed.move_cursor_to_first_non_blank()?;
+                    }
                 }
 
                 // return to the previous mode
@@ -1263,7 +1391,9 @@ impl Vi {
                 match movement {
                     RightUntil => {
                         move_type = Inclusive;
-                        match find_char(ed.current_buffer(), ed.cursor() + 1, c, count) {
+                        match find_char(ed.current_buffer(), ed.cursor() + 1, c, count)
+                            .filter(|i| *i < ed.line_end())
+                        {
                             Some(i) => {
                                 let prev_mode = self.mode_stack.pop();
                                 return_to_pos = match self.mode() {
@@ -1281,7 +1411,9 @@ impl Vi {
                     }
                     RightAt => {
                         move_type = Inclusive;
-                        match find_char(ed.current_buffer(), ed.cursor() + 1, c, count) {
+                        match find_char(ed.current_buffer(), ed.cursor() + 1, c, count)
+                            .filter(|i| *i < ed.line_end())
+                        {
                             Some(i) => {
                                 let prev_mode = self.mode_stack.pop();
                                 return_to_pos = match self.mode() {
@@ -1299,14 +1431,18 @@ impl Vi {
                     }
                     LeftUntil => {
                         move_type = Exclusive;
-                        match find_char_rev(ed.current_buffer(), ed.cursor(), c, count) {
+                        match find_char_rev(ed.current_buffer(), ed.cursor(), c, count)
+                            .filter(|i| *i >= ed.line_start())
+                        {
                             Some(i) => ed.move_cursor_to(i + 1),
                             None => Ok(()),
                         }
                     }
                     LeftAt => {
                         move_type = Exclusive;
-                        match find_char_rev(ed.current_buffer(), ed.cursor(), c, count) {
+                        match find_char_rev(ed.current_buffer(), ed.cursor(), c, count)
+                            .filter(|i| *i >= ed.line_start())
+                        {
                             Some(i) => ed.move_cursor_to(i),
                             None => Ok(()),
                         }
@@ -8542,12 +8678,12 @@ mod tests {
             // Yank the line, then insert with the esc sequence.
             simulate_key_codes(map, ed, chars("yyA!jk").iter());
             assert_eq!(ed.current_buffer().to_string(), "word!");
-            // Paste is the yanked line, not the j.
+            // Paste is the yanked line (on a line of its own), not the j.
             simulate_key_codes(map, ed, chars("p").iter());
-            assert_eq!(ed.current_buffer().to_string(), "word!word");
+            assert_eq!(ed.current_buffer().to_string(), "word!\nword");
             // Repeat the last insert (A!), the j is not part of it.
             simulate_key_codes(map, ed, chars("$.").iter());
-            assert_eq!(ed.current_buffer().to_string(), "word!word!");
+            assert_eq!(ed.current_buffer().to_string(), "word!\nword!");
         });
     }
 
