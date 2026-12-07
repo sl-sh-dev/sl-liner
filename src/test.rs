@@ -460,3 +460,83 @@ fn test_history_crlf_context() {
         &Some(vec!["a".to_string(), "b".to_string()])
     );
 }
+
+#[test]
+fn test_history_context_search() {
+    let mut h = History::new();
+    h.set_search_context(Some("/a".to_string()));
+    h.push("ls one").unwrap();
+    h.set_search_context(Some("/b".to_string()));
+    h.push("ls two").unwrap();
+    h.push("cat ls").unwrap();
+    // In /a the match from /a is found before the newer one from /b.
+    h.set_search_context(Some("/a".to_string()));
+    assert_eq!(h.get_newest_match(None, "ls"), Some(0));
+    // In /b (or with no context) the newest.
+    h.set_search_context(Some("/b".to_string()));
+    assert_eq!(h.get_newest_match(None, "ls"), Some(1));
+    h.set_search_context(None);
+    assert_eq!(h.get_newest_match(None, "ls"), Some(1));
+    // No match in the context: the newest that starts with it.
+    h.set_search_context(Some("/c".to_string()));
+    assert_eq!(h.get_newest_match(None, "ls"), Some(1));
+    // The subset: containing it, starting with it, then starting with it in
+    // the context (nearest last).
+    h.set_search_context(Some("/a".to_string()));
+    assert_eq!(h.get_history_subset("ls"), vec![2, 1, 0]);
+    h.set_search_context(Some("/b".to_string()));
+    assert_eq!(h.get_history_subset("ls"), vec![2, 0, 1]);
+}
+
+#[test]
+fn test_history_context_merge() {
+    let mut h = History::new();
+    h.set_max_contexts(2);
+    h.set_search_context(Some("/a".to_string()));
+    h.push("make").unwrap();
+    // The same item in another context is moved to the end with both.
+    h.set_search_context(Some("/b".to_string()));
+    h.push("make").unwrap();
+    assert_eq!(h.len(), 1);
+    assert_eq!(
+        h.get_context(0),
+        &Some(vec!["/a".to_string(), "/b".to_string()])
+    );
+    // Same item, a context it has: nothing changes.
+    h.push("make").unwrap();
+    assert_eq!(h.len(), 1);
+    // More than max contexts: any context (*), it matches everywhere.
+    h.set_search_context(Some("/c".to_string()));
+    h.push("make").unwrap();
+    assert_eq!(h.get_context(0), &Some(vec!["*".to_string()]));
+    h.push("other").unwrap();
+    h.set_search_context(Some("/z".to_string()));
+    assert_eq!(h.get_newest_match(None, "make"), Some(0));
+    // A * search context makes it *.
+    h.set_search_context(Some("*".to_string()));
+    h.push("other").unwrap();
+    assert_eq!(h.get_context(1), &Some(vec!["*".to_string()]));
+}
+
+#[test]
+fn test_history_file_not_found() {
+    let tmp = TempFile::new("not_found");
+    let mut h = History::new();
+    assert!(h.file_name().is_none());
+    // A file that does not exist is created (empty history).
+    assert_eq!(h.set_file_name_and_load_history(&tmp.0).unwrap(), 0);
+    assert!(tmp.0.exists());
+    assert_eq!(h.file_name(), tmp.0.to_str());
+    assert!(h.is_empty());
+    h.push("one").unwrap();
+    assert_eq!(fs::read_to_string(&tmp.0).unwrap(), "one\n");
+    // Loading a file that is not there is an error, the history is kept.
+    let missing = TempFile::new("missing");
+    assert!(h.load_history_file(&missing.0, false).is_err());
+    assert_eq!(h.len(), 1);
+    // The file removed: load_history fails, push still works (in memory).
+    fs::remove_file(&tmp.0).unwrap();
+    assert!(h.load_history(false).is_err());
+    h.push("two").unwrap();
+    assert_eq!(h.len(), 2);
+}
