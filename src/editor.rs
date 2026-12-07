@@ -239,8 +239,13 @@ impl<'a> Editor<'a> {
             self.cursor.set_no_eol(false);
             self.cursor.move_cursor_to_end_of_line(cur_buf!(self));
             // All of it (also if taller than the screen, it scrolls) so the
-            // whole line is left on the terminal.
-            self.display_term_inner(false, false)?;
+            // whole line is left on the terminal, colored as it is now (not
+            // the colors from before the last keys).
+            let used = self.term.is_using_closure();
+            self.term.use_closure(true);
+            let res = self.display_term_inner(false, false);
+            self.term.use_closure(used);
+            res?;
         }
         self.term.write_newline()?;
         self.term.flush()

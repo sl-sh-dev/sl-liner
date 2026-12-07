@@ -238,4 +238,41 @@ mod tests {
         assert!(res.is_err());
         assert_eq!(res.err().unwrap().kind(), ErrorKind::Interrupted);
     }
+
+    struct TwoCompleter;
+
+    impl Completer for TwoCompleter {
+        fn completions(&mut self, _start: &str) -> Vec<String> {
+            vec!["foo".into(), "bar".into()]
+        }
+    }
+
+    #[test]
+    /// The default handle_paste (a keymap that does not override it) inserts
+    /// the text cleaned up and closes the completion list.
+    fn default_handle_paste() {
+        let mut out = Vec::new();
+        let mut history = History::new();
+        let rules = DefaultEditorRules::default();
+        let mut buf = String::with_capacity(512);
+        let mut ed = Editor::new(
+            &mut out,
+            Prompt::from("prompt"),
+            None,
+            &mut history,
+            &mut buf,
+            &rules,
+        )
+        .unwrap();
+        let mut map = TestKeyMap;
+        map.handle_key(Key::new(KeyCode::Char('\t')), &mut ed, &mut TwoCompleter)
+            .unwrap();
+        map.handle_paste("a\r\nb\x1B\n", &mut ed, &mut EmptyCompleter)
+            .unwrap();
+        assert_eq!(ed.current_buffer().to_string(), "a\nb");
+        // Tab completes the pasted word (no list to cycle through).
+        map.handle_key(Key::new(KeyCode::Char('\t')), &mut ed, &mut EmptyCompleter)
+            .unwrap();
+        assert_eq!(ed.current_buffer().to_string(), "a\nb");
+    }
 }

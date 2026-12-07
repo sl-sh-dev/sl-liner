@@ -36,6 +36,10 @@ where it was buggy (noted below).
   that wraps early in the prompt).  Control chars (`\x01`/`\x02` readline
   style markers in a prompt, `\r`) have no width (unicode-width 0.2 gives them
   a width of 1).
+- The line left on the terminal when it is done is colored by the color
+  closure, it had the colors from before the last keys (the closure runs
+  after a pause in typing), e.g. Enter right after typing left the last
+  chars uncolored.
 - The color closure (`Context::edit_line`) is called once with the whole
   buffer instead of once per line, so it can see strings and parens that span
   lines.  If it does not keep the newlines it is called for each line as
@@ -236,7 +240,8 @@ as several entries, as before).  Existing history files are read as before.
 - The example no longer needs `regex`, its vi mode shows the `jk` esc sequence.
 - GitHub Actions now runs fmt, clippy, docs, an MSRV check and tests on Linux,
   macOS and Windows.
-- Many more tests (about 360, up from 258).
+- Many more tests (about 450, up from 258), including the input loop of
+  `Context` (scripted keys, pastes and timeouts).
 
 ## 0.7.0 and earlier
 

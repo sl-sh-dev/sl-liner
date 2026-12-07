@@ -463,6 +463,11 @@ impl<'a> Terminal<'a> {
         self.use_closure = use_closure;
     }
 
+    /// Is the color closure used (or the colors it gave last)?
+    pub(crate) fn is_using_closure(&self) -> bool {
+        self.use_closure
+    }
+
     /// The lines of text colorized by the closure.  It is called once with all
     /// of the text so it sees all the lines (an open string or paren on a
     /// previous line), if it does not keep the lines it is called for each
