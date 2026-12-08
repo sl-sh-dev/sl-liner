@@ -86,6 +86,10 @@ a crate that names them needs the same sl-console (0.11).
   next push or commit dropped the newest real entry.
 - A `#<ctx>` line in a history file with CRLF line endings kept the `\r` in
   the last context.
+- A new history file (from `History::set_file_name_and_load_history` or a
+  commit to a new path) was created with the default mode (usually 0644,
+  readable by everyone).  It is now 0600 on Unix; an existing file keeps its
+  mode.
 - Vi: an esc sequence (e.g. `jk`, `Vi::set_esc_sequence`) in pasted text left
   insert mode (#16).  `Context` now turns on bracketed paste while reading a
   line, so the terminal marks pasted text.  Until the terminal has shown it

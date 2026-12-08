@@ -22,6 +22,17 @@ const DEFAULT_MAX_SIZE: usize = 1000;
 const CONTEXT_HEADER: &str = "#<ctx>";
 const MULTILINE_HEADER: &str = "#<ml>";
 
+/// Create (or truncate) a file for writing.  A new file is only readable by
+/// its owner (mode 0600 on Unix), history can hold secrets.  An existing file
+/// keeps its mode.
+fn create_private(path: &Path) -> io::Result<File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options.open(path)
+}
+
 #[derive(Clone, Debug)]
 struct HistoryItem {
     context: Option<Vec<String>>,
@@ -300,7 +311,7 @@ impl History {
                 self.file_size = l;
             })
         } else {
-            File::create(path)?;
+            create_private(path)?;
             Ok(0)
         }
     }
@@ -560,7 +571,7 @@ impl History {
         buffers: impl Iterator<Item = &'b HistoryItem>,
         path: P,
     ) -> io::Result<u64> {
-        let mut file = BufWriter::new(File::create(&path)?);
+        let mut file = BufWriter::new(create_private(path.as_ref())?);
         let mut size = 0;
 
         // Write the commands to the history file.

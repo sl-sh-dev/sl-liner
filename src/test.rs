@@ -540,3 +540,24 @@ fn test_history_file_not_found() {
     h.push("two").unwrap();
     assert_eq!(h.len(), 2);
 }
+
+#[cfg(unix)]
+#[test]
+fn test_history_file_mode() {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = |p: &std::path::Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    // A new history file is created private.
+    let tmp = TempFile::new("mode_new");
+    let mut h = History::new();
+    h.set_file_name_and_load_history(&tmp.0).unwrap();
+    assert_eq!(mode(&tmp.0), 0o600);
+    // So is a new file written by a commit.
+    let other = TempFile::new("mode_commit");
+    h.push("secret").unwrap();
+    h.commit_to_file_path(&other.0).unwrap();
+    assert_eq!(mode(&other.0), 0o600);
+    // An existing file keeps its mode.
+    fs::set_permissions(&other.0, fs::Permissions::from_mode(0o640)).unwrap();
+    h.commit_to_file_path(&other.0).unwrap();
+    assert_eq!(mode(&other.0), 0o640);
+}
