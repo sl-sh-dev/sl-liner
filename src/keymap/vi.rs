@@ -1,30 +1,20 @@
 use std::io;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 use std::{cmp, mem};
 
 use sl_console::event::{Key, KeyCode, KeyMod};
 
-use crate::buffer::Buffer;
 use crate::Editor;
 use crate::KeyMap;
+use crate::buffer::Buffer;
+use crate::{Completer, util};
 
 pub trait ViKeywordRule {
     /// All alphanumeric characters and _ are considered valid for keywords in vi by default.
+    /// The str is a grapheme, its first char decides (combining marks after
+    /// it do not change it).
     fn is_vi_keyword(&self, str: &str) -> bool {
-        let mut ret = false;
-        if str == "_" {
-            ret = true
-        } else if !str.trim().is_empty() {
-            for c in str.chars() {
-                if c.is_alphanumeric() {
-                    ret = true;
-                } else {
-                    ret = false;
-                    break;
-                }
-            }
-        }
-        ret
+        str == "_" || str.chars().next().is_some_and(char::is_alphanumeric)
     }
 }
 
@@ -50,20 +40,8 @@ pub struct AlphanumericAndVariableKeywordRule<'a> {
 
 impl ViKeywordRule for AlphanumericAndVariableKeywordRule<'_> {
     fn is_vi_keyword(&self, str: &str) -> bool {
-        let mut ret = false;
-        if self.treat_as_keyword.contains(&str) {
-            ret = true
-        } else if !str.trim().is_empty() {
-            for c in str.chars() {
-                if c.is_alphanumeric() {
-                    ret = true;
-                } else {
-                    ret = false;
-                    break;
-                }
-            }
-        }
-        ret
+        self.treat_as_keyword.contains(&str)
+            || str.chars().next().is_some_and(char::is_alphanumeric)
     }
 }
 
@@ -202,6 +180,11 @@ impl ModeStack {
     }
 }
 
+/// The largest count: more is taken as this.  A count runs a command that many
+/// times (`99999999999p`), so a huge one would build an enormous buffer or
+/// take for ever; a line being edited never needs more.
+const MAX_COUNT: u32 = 10_000;
+
 fn is_movement_key_to_right(key: Key) -> bool {
     matches!(
         key.code,
@@ -287,6 +270,12 @@ impl ViMoveDir {
         };
         true
     }
+}
+
+/// Is pos the start of an empty line?
+fn is_empty_line(buf: &Buffer, pos: usize) -> bool {
+    let nl = |s: Option<&str>| matches!(s, Some("\n" | "\r\n" | "\r"));
+    (pos == 0 || nl(buf.grapheme_before(pos))) && nl(buf.grapheme_after(pos))
 }
 
 fn find_char(buf: &Buffer, start: usize, ch: char, count: usize) -> Option<usize> {
@@ -420,7 +409,20 @@ pub struct Vi {
     movement_reset: bool,
     last_char_movement: Option<(char, CharMovement)>,
     esc_sequence: Option<(char, char, u32)>,
-    last_insert_ms: u128,
+    // When the first key of the esc sequence was typed (if it was the last key).
+    esc_sequence_start: Option<Instant>,
+    // Replaying keys (repeat or a count), not typed.
+    replaying: bool,
+    // A pending command was aborted (the rest of a replay is not run).
+    aborted: bool,
+    // The operator is on a text object (not a motion).
+    text_object: bool,
+    // A delete of lines removed all of them (an empty buffer, not one empty
+    // line): deleting lines does nothing then (vim).
+    no_lines: bool,
+    // The text of a whole line yanked or deleted (yy, dd), paste puts it on a
+    // line of its own while it is still in the register.
+    linewise_register: Option<String>,
     keyword_rule: Box<dyn ViKeywordRule>,
     normal_prompt_prefix: Option<String>,
     normal_prompt_suffix: Option<String>,
@@ -443,7 +445,12 @@ impl Default for Vi {
             movement_reset: false,
             last_char_movement: None,
             esc_sequence: None,
-            last_insert_ms: 0,
+            esc_sequence_start: None,
+            replaying: false,
+            linewise_register: None,
+            aborted: false,
+            no_lines: false,
+            text_object: false,
             keyword_rule: Box::new(DefaultViKeywordRule::new()),
             normal_prompt_prefix: None,
             normal_prompt_suffix: None,
@@ -474,6 +481,10 @@ impl Vi {
         self.insert_prompt_suffix = suffix;
     }
 
+    /// Set a two key sequence that works like Esc in insert mode (for instance
+    /// 'j', 'k') if key2 is typed within timeout_ms of key1.  The sequence is
+    /// ignored in pasted text (if more input is already waiting when key1 is
+    /// read).
     pub fn set_esc_sequence(&mut self, key1: char, key2: char, timeout_ms: u32) {
         self.esc_sequence = Some((key1, key2, timeout_ms));
     }
@@ -483,6 +494,16 @@ impl Vi {
     }
 
     /// Get the current mode.
+    #[cfg(test)]
+    pub(crate) fn is_insert_mode(&self) -> bool {
+        self.mode() == Mode::Insert
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_normal_mode(&self) -> bool {
+        self.mode() == Mode::Normal
+    }
+
     fn mode(&self) -> Mode {
         self.mode_stack.mode()
     }
@@ -564,24 +585,48 @@ impl Vi {
         ed.set_no_eol(self.mode() == Normal);
         self.movement_reset = self.mode() != Mode::Insert;
 
-        if let Delete(_) | Yank(_) = last_mode {
+        if let Delete(start_pos) | Yank(start_pos) = last_mode {
             // perform the delete operation
-            match last_mode {
-                Mode::Delete(start_pos) => match move_type {
-                    Exclusive => ed.delete_until(start_pos)?,
-                    Inclusive => ed.delete_until_inclusive(start_pos)?,
-                },
-                Mode::Yank(start_pos) => match move_type {
-                    Exclusive => ed.yank_until(start_pos)?,
-                    Inclusive => ed.yank_until_inclusive(start_pos)?,
-                },
-                _ => unreachable!(),
+            let cursor = ed.cursor();
+            let len = ed.current_buffer().num_graphemes();
+            let lo = start_pos.min(cursor);
+            let hi = match move_type {
+                Exclusive => start_pos.max(cursor),
+                Inclusive => (start_pos.max(cursor) + 1).min(len),
+            };
+            let change = self.mode() == Insert;
+            let delete = matches!(last_mode, Delete(_)) && !change;
+            let (lo, hi, linewise) = if self.text_object {
+                // (only the delete of lines rule)
+                self.operator_range(ed, lo, hi, Inclusive, hi.saturating_sub(1), delete)
+            } else {
+                self.operator_range(ed, lo, hi, move_type, start_pos.max(cursor), delete)
+            };
+            ed.move_cursor_to(lo)?;
+            if let Some(last) = linewise {
+                self.linewise_op(ed, lo, last, last_mode, change)?;
+            } else {
+                // not lines (dd, cc and yy set it), nothing does not change
+                // the register
+                if hi > lo {
+                    self.linewise_register = None;
+                }
+                if let Yank(_) = last_mode {
+                    if hi > lo {
+                        ed.yank_until(hi)?;
+                    }
+                } else if hi > lo {
+                    // (deleting nothing would be a change for undo)
+                    ed.delete_until(hi)?;
+                }
             }
 
-            // update the last state
-            mem::swap(&mut self.last_command, &mut self.current_command);
-            self.last_insert = self.current_insert;
-            self.last_count = self.count;
+            // update the last state (a yank is not repeated)
+            if let Delete(_) = last_mode {
+                mem::swap(&mut self.last_command, &mut self.current_command);
+                self.last_insert = self.current_insert;
+                self.last_count = self.count;
+            }
 
             // reset our counts
             self.count = 0;
@@ -594,6 +639,98 @@ impl Vi {
         }
 
         self.set_editor_mode(ed)
+    }
+
+    /// The range an operator works on, from lo to hi (exclusive) of a motion
+    /// (that ended at end), and if it is linewise a position on its last line
+    /// (vim): an exclusive motion that ends at the start of a line ends at the
+    /// end of the line before it (b to the line above), linewise if it starts
+    /// in the indent; a delete over lines that starts in the indent and ends
+    /// before only whitespace is linewise.
+    fn operator_range(
+        &self,
+        ed: &Editor<'_>,
+        lo: usize,
+        mut hi: usize,
+        move_type: MoveType,
+        end: usize,
+        delete: bool,
+    ) -> (usize, usize, Option<usize>) {
+        let buf = ed.current_buffer();
+        let is_ws = |i: usize| matches!(buf.grapheme_after(i), Some(" " | "\t"));
+        let in_indent = (ed.line_start_of(lo)..lo).all(is_ws);
+        let spans = |hi: usize| ed.line_end_of(lo) < hi;
+        if move_type == MoveType::Exclusive && spans(hi) && ed.line_start_of(hi) == hi {
+            if in_indent {
+                // the newline ending the line before
+                return (lo, hi - 1, Some(hi - 1));
+            }
+            hi -= 1;
+        }
+        // on the last line (an exclusive end is not at the start of a line)
+        let last = if move_type == MoveType::Exclusive {
+            hi
+        } else {
+            end
+        };
+        let linewise =
+            delete && spans(hi) && in_indent && hi > lo && (hi..ed.line_end_of(last)).all(is_ws);
+        (lo, hi, linewise.then_some(last))
+    }
+
+    /// Delete, change or yank the lines from the one of lo to the one of
+    /// last, the register is the lines (linewise).
+    fn linewise_op<'a>(
+        &mut self,
+        ed: &mut Editor<'a>,
+        lo: usize,
+        last: usize,
+        mode: Mode,
+        change: bool,
+    ) -> io::Result<()> {
+        let len = ed.current_buffer().num_graphemes();
+        if len == 0 && self.no_lines && !matches!(mode, Mode::Yank(_)) {
+            // nothing to delete (not a change for undo or the register)
+            return Ok(());
+        }
+        let start = ed.line_start_of(lo);
+        let end = ed.line_end_of(last);
+        ed.move_cursor_to(start)?;
+        ed.yank_until(end)?;
+        self.linewise_register = Some(ed.current_buffer().range(start, end).to_string());
+        if let Mode::Yank(_) = mode {
+            return ed.move_cursor_to(lo);
+        }
+        if change {
+            // keep the (now empty) line
+            if end > start {
+                ed.delete_until_keep_register(end)?;
+            }
+            return Ok(());
+        }
+        if start == 0 && end == len {
+            // all the lines
+            self.no_lines = true;
+            if len == 0 {
+                // (no change for undo)
+                return Ok(());
+            }
+        }
+        if end < len {
+            ed.delete_until_keep_register(end + 1)?;
+        } else if start > 0 {
+            // the last lines and the newline before them
+            let buf = ed.current_buffer_mut();
+            buf.start_undo_group();
+            buf.remove_keep_register(start, end);
+            buf.remove_keep_register(start - 1, start);
+            buf.end_undo_group();
+            ed.move_cursor_to(start - 1)?;
+            ed.move_cursor_to_start_of_line()?;
+        } else {
+            ed.delete_until_keep_register(end)?;
+        }
+        ed.move_cursor_to_first_non_blank()
     }
 
     fn pop_mode<'a>(&mut self, ed: &mut Editor<'a>) -> io::Result<()> {
@@ -616,6 +753,11 @@ impl Vi {
 
     /// Return to normal mode.
     fn normal_mode_abort<'a>(&mut self, ed: &mut Editor<'a>) -> io::Result<()> {
+        // An aborted c (Insert under the Delete) ends its undo group.
+        if self.mode_stack.0.contains(&Mode::Insert) {
+            ed.current_buffer_mut().end_undo_group();
+        }
+        self.aborted = true;
         self.mode_stack.clear();
         ed.set_no_eol(true);
         self.count = 0;
@@ -630,39 +772,170 @@ impl Vi {
         }
     }
 
-    /// Get the current count or the number of remaining chars in the buffer.
-    fn move_count_left<'a>(&self, ed: &Editor<'a>) -> usize {
-        cmp::min(ed.cursor(), self.move_count())
+    /// The first change in insert mode after the cursor moved starts a new
+    /// insert (undo group and what . repeats), vim behaves as if this was 'i'.
+    fn start_insert_after_movement<'a>(&mut self, ed: &mut Editor<'a>) {
+        if self.movement_reset {
+            ed.current_buffer_mut().end_undo_group();
+            ed.current_buffer_mut().start_undo_group();
+            self.last_command.clear();
+            self.movement_reset = false;
+            self.last_insert = Some(Key::new(KeyCode::Char('i')));
+        }
     }
 
-    /// Get the current count or the number of remaining chars in the buffer.
+    /// Each repeat of an insert started with o or O (a count) is on a new
+    /// line after the text inserted (vim).
+    fn open_line_for_repeat<'a>(&mut self, ed: &mut Editor<'a>) -> io::Result<()> {
+        match self.last_insert.map(|k| k.code) {
+            Some(KeyCode::Char('o' | 'O')) => ed.insert_newline(),
+            _ => Ok(()),
+        }
+    }
+
+    /// w or W with count, for an operator the last word stops at the end of
+    /// its line (vim): dw on the last word of a line does not join the next
+    /// line, on an empty line it goes to the start of the next one.
+    fn word_motion(&self, ed: &mut Editor<'_>, count: usize, big: bool) -> io::Result<()> {
+        let mv = |ed: &mut Editor<'_>, n: usize| {
+            if big {
+                self.move_word_ws(ed, n)
+            } else {
+                self.move_word(ed, n)
+            }
+        };
+        if self.mode() == Mode::Normal {
+            return mv(ed, count);
+        }
+        if count > 1 {
+            mv(ed, count - 1)?;
+        }
+        let start = ed.cursor();
+        mv(ed, 1)?;
+        let end = ed.line_end_of(start);
+        if ed.cursor() > end {
+            let to = if start == end { end + 1 } else { end };
+            ed.move_cursor_to(to)?;
+        }
+        Ok(())
+    }
+
+    /// Get the current count or the number of chars before the cursor on the
+    /// line.
+    fn move_count_left<'a>(&self, ed: &Editor<'a>) -> usize {
+        cmp::min(ed.cursor() - ed.line_start(), self.move_count())
+    }
+
+    /// Get the current count or the number of remaining chars on the line.
     fn move_count_right<'a>(&self, ed: &Editor<'a>) -> usize {
-        cmp::min(
-            ed.current_buffer().num_graphemes() - ed.cursor(),
-            self.move_count(),
-        )
+        cmp::min(ed.line_end() - ed.cursor(), self.move_count())
+    }
+
+    /// Put the linewise register (yy, dd) on new lines after (below) or
+    /// before (above) the line, false if the register is not linewise.
+    fn put_lines<'a>(
+        &mut self,
+        ed: &mut Editor<'a>,
+        after: bool,
+        count: usize,
+    ) -> io::Result<bool> {
+        let Some(text) = self.linewise_register.clone() else {
+            return Ok(false);
+        };
+        if ed.current_buffer().register() != Some(text.as_str()) {
+            self.linewise_register = None;
+            return Ok(false);
+        }
+        let lines = vec![text; count.max(1)].join("\n");
+        let start = if after {
+            let end = ed.line_end();
+            ed.current_buffer_mut()
+                .insert_str(end, &format!("\n{lines}"));
+            end + 1
+        } else {
+            let start = ed.line_start();
+            ed.current_buffer_mut()
+                .insert_str(start, &format!("{lines}\n"));
+            start
+        };
+        ed.move_cursor_to(start)?;
+        ed.move_cursor_to_first_non_blank()?;
+        Ok(true)
+    }
+
+    /// Join the line with the next count lines (J), the newline and the
+    /// indentation of the next line become one space.
+    fn join_lines<'a>(&mut self, ed: &mut Editor<'a>, count: usize) -> io::Result<()> {
+        let mut joined_at = None;
+        // undone together
+        ed.current_buffer_mut().start_undo_group();
+        for _ in 0..count.max(1) {
+            let end = ed.line_end();
+            let buf = ed.current_buffer();
+            let len = buf.num_graphemes();
+            if end >= len {
+                break;
+            }
+            let mut next = end + 1;
+            while matches!(buf.grapheme_after(next), Some(" " | "\t")) {
+                next += 1;
+            }
+            let space = end > ed.line_start()
+                && !matches!(buf.grapheme_before(end), Some(" " | "\t"))
+                && next < len
+                && !matches!(buf.grapheme_after(next), Some("\n" | "\r\n" | ")"));
+            let buf = ed.current_buffer_mut();
+            buf.remove_keep_register(end, next);
+            if space {
+                buf.insert_str(end, " ");
+            }
+            joined_at = Some(end);
+        }
+        ed.current_buffer_mut().end_undo_group();
+        match joined_at {
+            Some(pos) => ed.move_cursor_to(pos),
+            None => Ok(()),
+        }
     }
 
     fn repeat<'a>(&mut self, ed: &mut Editor<'a>) -> io::Result<()> {
+        // the count replaces the count of the change (if it did something)
+        let (last_count, edits) = (self.last_count, ed.current_buffer().num_actions());
         self.last_count = self.count;
         let keys = mem::take(&mut self.last_command);
+        let was_replaying = mem::replace(&mut self.replaying, true);
+        let res = self.replay(&keys, ed);
+        self.replaying = was_replaying;
 
+        // restore the last command
+        self.last_command = keys;
+        if ed.current_buffer().num_actions() == edits {
+            self.last_count = last_count;
+        }
+
+        res
+    }
+
+    fn replay<'a>(&mut self, keys: &[Key], ed: &mut Editor<'a>) -> io::Result<()> {
+        self.aborted = false;
         if let Some(insert_key) = self.last_insert {
             // enter insert mode if necessary
             self.handle_key_core(insert_key, ed)?;
         }
 
-        for k in &keys {
+        for k in keys {
             self.handle_key_core(*k, ed)?;
+            // The command did not happen (cf. with no . on the line), the
+            // rest of the keys are not commands.
+            if self.aborted {
+                return Ok(());
+            }
         }
 
         if self.last_insert.is_some() {
             // leave insert mode
             self.handle_key_core(Key::new(KeyCode::Esc), ed)?;
         }
-
-        // restore the last command
-        self.last_command = keys;
 
         Ok(())
     }
@@ -698,69 +971,74 @@ impl Vi {
                 // perform any repeats
                 if self.count > 0 {
                     self.last_count = self.count;
-                    for _ in 1..self.count {
+                    let was_replaying = mem::replace(&mut self.replaying, true);
+                    let mut res = ed.hold_display(true);
+                    self.aborted = false;
+                    'repeat: for _ in 1..self.count {
                         let keys = mem::take(&mut self.last_command);
+                        res = self.open_line_for_repeat(ed);
+                        if res.is_err() {
+                            break 'repeat;
+                        }
                         for k in keys {
-                            self.handle_key_core(k, ed)?;
+                            res = self.handle_key_core(k, ed);
+                            if res.is_err() || self.aborted {
+                                break 'repeat;
+                            }
                         }
                     }
+                    self.replaying = was_replaying;
+                    let shown = ed.hold_display(false);
+                    res?;
+                    shown?;
                     self.count = 0;
                 }
-                // cursor moves to the left when switching from insert to normal mode
-                ed.move_cursor_left(1)?;
+                // cursor moves to the left when switching from insert to normal
+                // mode (but not to the previous line)
+                if ed.cursor() > ed.line_start() {
+                    ed.move_cursor_left(1)?;
+                }
                 self.pop_mode(ed)
             }
             (KeyCode::Char(c), None) => {
-                let in_ms = if let Ok(duration) = SystemTime::now().duration_since(UNIX_EPOCH) {
-                    duration.as_millis()
-                } else {
-                    0
-                };
-                if self.movement_reset {
-                    ed.current_buffer_mut().end_undo_group();
-                    ed.current_buffer_mut().start_undo_group();
-                    self.last_command.clear();
-                    self.movement_reset = false;
-                    // vim behaves as if this was 'i'
-                    self.last_insert = Some(Key::new(KeyCode::Char('i')));
-                }
+                let now = Instant::now();
+                self.start_insert_after_movement(ed);
+                let esc_sequence_start = self.esc_sequence_start.take();
                 let mut esc = false;
-                if let Some((s1, s2, ms)) = self.esc_sequence {
-                    if let Some(Key {
-                        code: KeyCode::Char(last_c),
-                        mods: None,
-                    }) = self.last_command.last()
-                    {
-                        if *last_c == s1
-                            && c == s2
-                            && (in_ms > 0)
-                            && (in_ms - self.last_insert_ms) < ms as u128
-                        {
-                            esc = true;
-                        }
-                    }
+                if let (Some((s1, s2, ms)), Some(start)) = (self.esc_sequence, esc_sequence_start)
+                    && c == s2
+                    && self.last_command.last() == Some(&Key::new(KeyCode::Char(s1)))
+                    && now.duration_since(start) < Duration::from_millis(ms as u64)
+                    // The first key must be right before the cursor, keys handled
+                    // outside of the keymap (accepting an autosuggestion, Tab
+                    // completion...) do not reset the sequence.
+                    && ed.current_buffer().grapheme_before(ed.cursor()) == Some(s1.to_string().as_str())
+                {
+                    esc = true;
                 }
-                self.last_insert_ms = in_ms;
                 if esc {
-                    ed.move_cursor_left(1)?;
-                    let pos = ed.cursor() + self.move_count_right(ed);
-                    ed.delete_until_silent(pos)?;
+                    // Remove the first key of the sequence from the buffer
+                    // (but not the paste register) and the repeatable insert.
+                    self.last_command.pop();
+                    let pos = ed.cursor().saturating_sub(1);
+                    ed.delete_until_keep_register(pos)?;
                     self.handle_key_insert(Key::new(KeyCode::Esc), ed)
                 } else {
+                    // Start of the esc sequence, unless this is pasted text.
+                    if let Some((s1, _, _)) = self.esc_sequence
+                        && c == s1
+                        && !ed.is_input_pending()
+                        && !self.replaying
+                    {
+                        self.esc_sequence_start = Some(now);
+                    }
                     self.last_command.push(key);
                     ed.insert_after_cursor(c)
                 }
             }
             // delete and backspace need to be included in the command buffer
             (KeyCode::Backspace, None) | (KeyCode::Delete, None) => {
-                if self.movement_reset {
-                    ed.current_buffer_mut().end_undo_group();
-                    ed.current_buffer_mut().start_undo_group();
-                    self.last_command.clear();
-                    self.movement_reset = false;
-                    // vim behaves as if this was 'i'
-                    self.last_insert = Some(Key::new(KeyCode::Char('i')));
-                }
+                self.start_insert_after_movement(ed);
                 self.last_command.push(key);
                 self.handle_key_common(key, ed)
             }
@@ -778,17 +1056,17 @@ impl Vi {
                 self.count = 0;
                 self.movement_reset = true;
                 ed.current_buffer_mut().end_undo_group();
-                ed.move_up()?;
+                let res = ed.move_up();
                 ed.current_buffer_mut().start_undo_group();
-                Ok(())
+                res
             }
             (KeyCode::Down, None) => {
                 self.count = 0;
                 self.movement_reset = true;
                 ed.current_buffer_mut().end_undo_group();
-                ed.move_down()?;
+                let res = ed.move_down();
                 ed.current_buffer_mut().start_undo_group();
-                Ok(())
+                res
             }
             _ => self.handle_key_common(key, ed),
         }
@@ -830,7 +1108,12 @@ impl Vi {
                     KeyCode::Char('a') => {
                         self.last_insert = Some(key);
                         self.set_mode(Insert, ed)?;
-                        ed.move_cursor_right(1)
+                        // not past the newline of an empty line
+                        if ed.cursor() < ed.line_end() {
+                            ed.move_cursor_right(1)
+                        } else {
+                            Ok(())
+                        }
                     }
                     KeyCode::Char('A') => {
                         self.last_insert = Some(key);
@@ -840,7 +1123,39 @@ impl Vi {
                     KeyCode::Char('I') => {
                         self.last_insert = Some(key);
                         self.set_mode(Insert, ed)?;
-                        ed.move_cursor_to_start_of_line()
+                        ed.move_cursor_to_first_non_blank()
+                    }
+                    KeyCode::Char('o') => {
+                        // open a line below
+                        self.last_insert = Some(key);
+                        self.set_mode(Insert, ed)?;
+                        let end = ed.line_end();
+                        ed.move_cursor_to(end)?;
+                        ed.insert_newline()
+                    }
+                    KeyCode::Char('O') => {
+                        // open a line above
+                        self.last_insert = Some(key);
+                        self.set_mode(Insert, ed)?;
+                        let start = ed.line_start();
+                        ed.move_cursor_to(start)?;
+                        ed.insert_newline()?;
+                        ed.move_cursor_left(1)
+                    }
+                    // J on the last line fails (. repeats what it did)
+                    KeyCode::Char('J') if ed.line_end() >= ed.current_buffer().num_graphemes() => {
+                        self.count = 0;
+                        Ok(())
+                    }
+                    KeyCode::Char('J') => {
+                        // update the last command state
+                        self.last_insert = None;
+                        self.last_command.clear();
+                        self.last_command.push(key);
+                        self.last_count = self.count;
+                        let count = self.move_count().saturating_sub(1).max(1);
+                        self.count = 0;
+                        self.join_lines(ed, count)
                     }
                     KeyCode::Char('s') => {
                         self.last_insert = Some(key);
@@ -863,7 +1178,9 @@ impl Vi {
                             // handle special 'c' key stuff
                             self.current_insert = Some(key);
                             self.current_command.clear();
-                            self.set_mode(Insert, ed)?;
+                            // what . repeats is replaced when the change is
+                            // done (not if it is aborted)
+                            self.set_mode_preserve_last(Insert, ed)?;
                         }
 
                         let start_pos = ed.cursor();
@@ -884,18 +1201,25 @@ impl Vi {
                         self.count = 0;
                         self.last_count = 0;
 
-                        ed.delete_all_after_cursor()
+                        // (deleting nothing would be a change for undo)
+                        if ed.cursor() < ed.line_end() {
+                            self.linewise_register = None;
+                            ed.delete_to_end_of_line()?;
+                        }
+                        Ok(())
+                    }
+                    KeyCode::Char('S') => {
+                        // S is cc (vim)
+                        let c = Key::new(KeyCode::Char('c'));
+                        self.handle_key_core(c, ed)?;
+                        self.handle_key_core(c, ed)
                     }
                     KeyCode::Char('C') => {
-                        // update the last command state
-                        self.last_insert = None;
-                        self.last_command.clear();
-                        self.last_command.push(key);
+                        // an insert (repeated with the text typed)
+                        self.last_insert = Some(key);
                         self.count = 0;
-                        self.last_count = 0;
-
-                        self.set_mode_preserve_last(Insert, ed)?;
-                        ed.delete_all_after_cursor()
+                        self.set_mode(Insert, ed)?;
+                        ed.delete_to_end_of_line()
                     }
                     KeyCode::Char('.') => {
                         // repeat the last command
@@ -907,7 +1231,9 @@ impl Vi {
                             // otherwise use count
                             (_, _) => self.count,
                         };
-                        self.repeat(ed)
+                        let res = self.repeat(ed);
+                        self.count = 0;
+                        res
                     }
                     KeyCode::Char('h') | KeyCode::Left | KeyCode::Backspace => {
                         let count = self.move_count_left(ed);
@@ -920,11 +1246,36 @@ impl Vi {
                         self.pop_mode_after_movement(Exclusive, ed)
                     }
                     KeyCode::Char('k') | KeyCode::Up => {
-                        ed.move_up()?;
+                        // with a count as many lines as there are (not on
+                        // to the history)
+                        let lines = ed
+                            .current_buffer()
+                            .range(0, ed.line_start())
+                            .matches('\n')
+                            .count();
+                        for _ in 0..if self.count > 1 {
+                            (self.count as usize).min(lines)
+                        } else {
+                            1
+                        } {
+                            ed.move_up()?;
+                        }
                         self.pop_mode_after_movement(Exclusive, ed)
                     }
                     KeyCode::Char('j') | KeyCode::Down => {
-                        ed.move_down()?;
+                        let len = ed.current_buffer().num_graphemes();
+                        let lines = ed
+                            .current_buffer()
+                            .range(ed.line_end(), len)
+                            .matches('\n')
+                            .count();
+                        for _ in 0..if self.count > 1 {
+                            (self.count as usize).min(lines)
+                        } else {
+                            1
+                        } {
+                            ed.move_down()?;
+                        }
                         self.pop_mode_after_movement(Exclusive, ed)
                     }
                     KeyCode::Char('t') => self.set_mode(Mode::MoveToChar(RightUntil), ed),
@@ -935,12 +1286,12 @@ impl Vi {
                     KeyCode::Char(',') => self.handle_key_move_to_char(key, ReverseRepeat, ed),
                     KeyCode::Char('w') => {
                         let count = self.move_count();
-                        self.move_word(ed, count)?;
+                        self.word_motion(ed, count, false)?;
                         self.pop_mode_after_movement(Exclusive, ed)
                     }
                     KeyCode::Char('W') => {
                         let count = self.move_count();
-                        self.move_word_ws(ed, count)?;
+                        self.word_motion(ed, count, true)?;
                         self.pop_mode_after_movement(Exclusive, ed)
                     }
                     KeyCode::Char('e') => {
@@ -952,6 +1303,25 @@ impl Vi {
                         let count = self.move_count();
                         self.move_to_end_of_word_ws(ed, count)?;
                         self.pop_mode_after_movement(Inclusive, ed)
+                    }
+                    // for an operator b fails if a word of the count starts at
+                    // the start of the buffer, the operator is aborted (vim,
+                    // getting to the start ends it)
+                    KeyCode::Char('b') | KeyCode::Char('B') if self.mode() != Normal => {
+                        for _ in 0..self.move_count() {
+                            if ed.cursor() == 0 {
+                                return self.normal_mode_abort(ed);
+                            }
+                            if key.code == KeyCode::Char('b') {
+                                self.move_word_back(ed, 1)?;
+                            } else {
+                                self.move_word_ws_back(ed, 1)?;
+                            }
+                            if ed.cursor() == 0 && !is_empty_line(ed.current_buffer(), 0) {
+                                break;
+                            }
+                        }
+                        self.pop_mode_after_movement(Exclusive, ed)
                     }
                     KeyCode::Char('b') => {
                         let count = self.move_count();
@@ -972,17 +1342,27 @@ impl Vi {
                     KeyCode::Char(i @ '0'..='9') => {
                         if let Some(i) = i.to_digit(10) {
                             // count = count * 10 + i
-                            self.count = self.count.saturating_mul(10).saturating_add(i);
+                            self.count =
+                                (self.count.saturating_mul(10).saturating_add(i)).min(MAX_COUNT);
                         }
                         Ok(())
                     }
                     KeyCode::Char('^') => {
-                        ed.move_cursor_to_start_of_line()?;
+                        ed.move_cursor_to_first_non_blank()?;
+                        // on the last char of a blank line (vim)
+                        if ed.cursor() == ed.line_end() && ed.cursor() > ed.line_start() {
+                            ed.move_cursor_left(1)?;
+                        }
                         self.pop_mode_after_movement(Exclusive, ed)
                     }
                     KeyCode::Char('$') => {
+                        let motion = self.mode() == Normal;
                         ed.move_cursor_to_end_of_line()?;
-                        self.pop_mode_after_movement(Exclusive, ed)
+                        self.pop_mode_after_movement(Exclusive, ed)?;
+                        if motion {
+                            ed.keep_end_of_line();
+                        }
+                        Ok(())
                     }
                     KeyCode::Char('x') | KeyCode::Delete => {
                         // update the last command state
@@ -992,7 +1372,15 @@ impl Vi {
                         self.last_count = self.count;
 
                         let pos = ed.cursor() + self.move_count_right(ed);
-                        ed.delete_until(pos)?;
+                        if pos > ed.cursor() {
+                            self.linewise_register = None;
+                            ed.delete_until(pos)?;
+                        }
+                        self.count = 0;
+                        Ok(())
+                    }
+                    // nothing to change (an empty line), not what . repeats
+                    KeyCode::Char('~') if ed.cursor() >= ed.line_end() => {
                         self.count = 0;
                         Ok(())
                     }
@@ -1007,6 +1395,7 @@ impl Vi {
                         for _ in 0..self.move_count_right(ed) {
                             ed.flip_case()?;
                         }
+                        self.count = 0;
                         self.pop_mode(ed)?;
                         Ok(())
                     }
@@ -1022,15 +1411,38 @@ impl Vi {
                         }
                         Ok(())
                     }
-                    KeyCode::Char('p') => {
+                    KeyCode::Char('p') | KeyCode::Char('P') => {
+                        let after = key.code == KeyCode::Char('p');
+                        // . repeats it
+                        self.last_insert = None;
+                        self.last_command.clear();
+                        self.last_command.push(key);
+                        self.last_count = self.count;
                         let count = self.move_count();
                         self.count = 0;
-                        ed.paste(true, count)
-                    }
-                    KeyCode::Char('P') => {
-                        let count = self.move_count();
-                        self.count = 0;
-                        ed.paste(false, count)
+                        if self.put_lines(ed, after, count)? {
+                            return Ok(());
+                        }
+                        let (before, len) = (ed.cursor(), ed.current_buffer().num_graphemes());
+                        // on an empty line p puts at the cursor
+                        ed.paste(after && ed.line_start() < ed.line_end(), count)?;
+                        let added = ed.current_buffer().num_graphemes() - len;
+                        let lines = ed
+                            .current_buffer()
+                            .register()
+                            .is_some_and(|r| r.contains('\n'));
+                        if lines && added > 0 {
+                            // text of more than one line: the cursor at its
+                            // start (vim)
+                            let start =
+                                if after && ed.line_start_of(before) < ed.line_end_of(before) {
+                                    before + 1
+                                } else {
+                                    before
+                                };
+                            ed.move_cursor_to(start)?;
+                        }
+                        Ok(())
                     }
                     _ => self.handle_key_common(key, ed),
                 }
@@ -1053,13 +1465,26 @@ impl Vi {
 
                     // replace count characters
                     ed.current_buffer_mut().start_undo_group();
-                    for _ in 0..self.move_count_right(ed) {
-                        ed.delete_after_cursor()?;
-                        ed.insert_after_cursor(c)?;
-                    }
+                    // The replaced chars do not go into the register (vim).
+                    let n = self.move_count_right(ed);
+                    let res = (|| {
+                        ed.delete_until_keep_register(ed.cursor() + n)?;
+                        if c == '\n' {
+                            // with one line break, the cursor at the start of
+                            // the new line (vim)
+                            ed.insert_after_cursor(c)
+                        } else {
+                            for _ in 0..n {
+                                ed.insert_after_cursor(c)?;
+                            }
+                            ed.move_cursor_left(1)
+                        }
+                    })();
                     ed.current_buffer_mut().end_undo_group();
-
-                    ed.move_cursor_left(1)?;
+                    res?;
+                } else {
+                    // (not a command that changes the column j and k keep)
+                    self.aborted = true;
                 }
                 self.pop_mode(ed)?;
             }
@@ -1082,7 +1507,9 @@ impl Vi {
             (0, _) => self.secondary_count,
             _ => {
                 // secondary_count * count
-                self.secondary_count.saturating_mul(self.count)
+                self.secondary_count
+                    .saturating_mul(self.count)
+                    .min(MAX_COUNT)
             }
         };
     }
@@ -1098,16 +1525,27 @@ impl Vi {
             self.current_insert,
         ) {
             // check if this is a movement key
-            (key, Some(text_object), _) if key.mods == None => {
+            (key, Some(text_object), _) if key.mods.is_none() => {
                 self.current_command.push(key);
-                self.current_insert = None;
                 self.set_mode(Mode::TextObject(text_object), ed)?;
                 Ok(())
             }
-            (key, _, _)
-                if is_movement_key(key)
-                    | (key.code == KeyCode::Char('0') && key.mods == None && self.count == 0) =>
-            {
+            // 0 (not part of a count) to the start of the line, after
+            // set_count it would be a digit (2d0 or d0 repeated)
+            (
+                Key {
+                    code: KeyCode::Char('0'),
+                    mods: None,
+                },
+                _,
+                _,
+            ) if self.count == 0 => {
+                self.set_count();
+                self.current_command.push(key);
+                ed.move_cursor_to_start_of_line()?;
+                self.pop_mode_after_movement(MoveType::Exclusive, ed)
+            }
+            (key, _, _) if is_movement_key(key) => {
                 self.set_count();
 
                 // update the last command state
@@ -1167,15 +1605,24 @@ impl Vi {
                 // last command here anyway ¯\_(ツ)_/¯
                 self.current_command.push(key);
 
-                // delete or yank the whole line
+                // delete, change or yank the whole line (of a multi-line
+                // buffer), the register is the line (linewise)
                 self.count = 0;
                 self.secondary_count = 0;
-                ed.move_cursor_to_start_of_line()?;
-                if key.code == KeyCode::Char('y') {
-                    ed.yank_all_after_cursor()?;
-                } else {
-                    ed.delete_all_after_cursor()?;
+                if key.code != KeyCode::Char('y') {
+                    // what . repeats
+                    mem::swap(&mut self.last_command, &mut self.current_command);
+                    self.last_insert = self.current_insert;
+                    self.last_count = 0;
                 }
+                let mode = if key.code == KeyCode::Char('y') {
+                    Mode::Yank(0)
+                } else {
+                    Mode::Delete(0)
+                };
+                // yy does not move the cursor, cc keeps the (now empty) line
+                let cursor = ed.cursor();
+                self.linewise_op(ed, cursor, cursor, mode, key.code == KeyCode::Char('c'))?;
 
                 // return to the previous mode
                 self.pop_mode(ed)
@@ -1196,6 +1643,8 @@ impl Vi {
 
         let count = self.move_count();
         self.count = 0;
+        // ; and , after t or T skip a char right next to the cursor (vim)
+        let skip = usize::from(matches!(movement, Repeat | ReverseRepeat) && count == 1);
 
         let (key_code, movement) = match (key, movement, self.last_char_movement) {
             // repeat the last movement
@@ -1236,7 +1685,9 @@ impl Vi {
                 match movement {
                     RightUntil => {
                         move_type = Inclusive;
-                        match find_char(ed.current_buffer(), ed.cursor() + 1, c, count) {
+                        match find_char(ed.current_buffer(), ed.cursor() + 1 + skip, c, count)
+                            .filter(|i| *i < ed.line_end())
+                        {
                             Some(i) => {
                                 let prev_mode = self.mode_stack.pop();
                                 return_to_pos = match self.mode() {
@@ -1249,12 +1700,15 @@ impl Vi {
                                 self.set_mode_preserve_last(prev_mode, ed)?;
                                 ed.move_cursor_to(i - 1)
                             }
-                            None => Ok(()),
+                            // not on the line, a pending command is aborted
+                            None => return self.normal_mode_abort(ed),
                         }
                     }
                     RightAt => {
                         move_type = Inclusive;
-                        match find_char(ed.current_buffer(), ed.cursor() + 1, c, count) {
+                        match find_char(ed.current_buffer(), ed.cursor() + 1, c, count)
+                            .filter(|i| *i < ed.line_end())
+                        {
                             Some(i) => {
                                 let prev_mode = self.mode_stack.pop();
                                 return_to_pos = match self.mode() {
@@ -1267,21 +1721,33 @@ impl Vi {
                                 self.set_mode_preserve_last(prev_mode, ed)?;
                                 ed.move_cursor_to(i)
                             }
-                            None => Ok(()),
+                            // not on the line, a pending command is aborted
+                            None => return self.normal_mode_abort(ed),
                         }
                     }
                     LeftUntil => {
                         move_type = Exclusive;
-                        match find_char_rev(ed.current_buffer(), ed.cursor(), c, count) {
+                        match find_char_rev(
+                            ed.current_buffer(),
+                            ed.cursor().saturating_sub(skip),
+                            c,
+                            count,
+                        )
+                        .filter(|i| *i >= ed.line_start())
+                        {
                             Some(i) => ed.move_cursor_to(i + 1),
-                            None => Ok(()),
+                            // not on the line, a pending command is aborted
+                            None => return self.normal_mode_abort(ed),
                         }
                     }
                     LeftAt => {
                         move_type = Exclusive;
-                        match find_char_rev(ed.current_buffer(), ed.cursor(), c, count) {
+                        match find_char_rev(ed.current_buffer(), ed.cursor(), c, count)
+                            .filter(|i| *i >= ed.line_start())
+                        {
                             Some(i) => ed.move_cursor_to(i),
-                            None => Ok(()),
+                            // not on the line, a pending command is aborted
+                            None => return self.normal_mode_abort(ed),
                         }
                     }
                     Repeat | ReverseRepeat => unreachable!(),
@@ -1345,11 +1811,14 @@ impl Vi {
         text_object: TextObjectMode,
         ed: &mut Editor<'a>,
     ) -> io::Result<()> {
+        // what . repeats (daw is d, a and w)
+        self.current_command.push(key);
         self.pop_mode(ed)?;
 
         self.set_count();
 
-        match (TextObjectMovement::from_key_code(key.code), key.mods) {
+        self.text_object = true;
+        let res = match (TextObjectMovement::from_key_code(key.code), key.mods) {
             (Some(movement), None) => match movement {
                 TextObjectMovement::Word => self.handle_text_object_movement_word(text_object, ed),
                 TextObjectMovement::Surround(beg, end) => {
@@ -1357,7 +1826,9 @@ impl Vi {
                 }
             },
             (_, _) => self.normal_mode_abort(ed),
-        }
+        };
+        self.text_object = false;
+        res
     }
 
     fn handle_text_object_movement_surround<'a>(
@@ -1413,6 +1884,19 @@ impl Vi {
                 behind = find_char_rev(buf, start, beg, count);
                 ahead = find_char(buf, start, end, count);
             }
+            if count == 1
+                && beg != end
+                && behind.is_none()
+                && ahead.is_none()
+                && !curr_char.eq(&beg.to_string())
+            {
+                // not in one (no unmatched open or close), the next
+                // one after the cursor (vim)
+                if let Some(open) = find_char(buf, start, beg, 1) {
+                    behind = Some(open);
+                    ahead = find_char_balance_delim(buf, open + 1, end, beg, 1);
+                }
+            }
             if let (Some(r_idx), Some(f_idx)) = (behind, ahead) {
                 let (mode, move_type) = match text_object {
                     TextObjectMode::Whole => {
@@ -1446,64 +1930,131 @@ impl Vi {
         }
     }
 
+    /// The class of a grapheme for word motions and objects (a word is a run
+    /// of one class, vim): 0 whitespace, 1 other (punctuation), 2 a keyword
+    /// char, 3 an emoji, and keyword chars of CJK ideographs, hiragana,
+    /// katakana and hangul each a class of their own.  For WORDs (big) 1 for
+    /// all but whitespace.
+    fn char_class(&self, s: &str, big: bool) -> u32 {
+        let Some(c) = s.chars().next() else {
+            return 0;
+        };
+        if s.trim().is_empty() {
+            0
+        } else if big {
+            1
+        } else if self.keyword_rule.is_vi_keyword(s) {
+            match c as u32 {
+                0x3040..=0x309F => 0x3040,
+                0x30A0..=0x30FF => 0x30A0,
+                0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF | 0x20000..=0x2FFFF => 0x4E00,
+                0xAC00..=0xD7A3 => 0xAC00,
+                _ => 2,
+            }
+        } else if matches!(c as u32, 0x2600..=0x27BF | 0x1F000..=0x1FAFF) {
+            3
+        } else {
+            1
+        }
+    }
+
+    fn word_class(&self, s: &str) -> u32 {
+        self.char_class(s, false)
+    }
+
+    /// The range of iw (inner) or aw (whole) with count on the cursor's line
+    /// (vim): runs of the same class, whitespace is a run for iw, aw is a word
+    /// and the whitespace after it (or before it if there is none after it),
+    /// on whitespace the whitespace and the word after it.  None on an empty
+    /// line.
+    fn word_object_range(
+        &self,
+        ed: &Editor<'_>,
+        whole: bool,
+        count: usize,
+    ) -> Option<(usize, usize)> {
+        let (ls, le, c) = (ed.line_start(), ed.line_end(), ed.cursor());
+        if c >= le {
+            return None;
+        }
+        let buf = ed.current_buffer();
+        let class = |i: usize| self.word_class(buf.grapheme_after(i).unwrap_or(" "));
+        let run_end = |mut i: usize| {
+            let cl = class(i);
+            while i < le && class(i) == cl {
+                i += 1;
+            }
+            i
+        };
+        let mut start = c;
+        while start > ls && class(start - 1) == class(c) {
+            start -= 1;
+        }
+        let mut end = start;
+        let started_on_word = class(c) != 0;
+        for _ in 0..count {
+            if end >= le {
+                // the count goes past the line (vim fails at the end of the
+                // buffer or goes on to the next line)
+                return None;
+            }
+            end = run_end(end);
+            if whole && end < le {
+                // a word after the whitespace, the whitespace after the word
+                if (class(end) == 0) == started_on_word {
+                    end = run_end(end);
+                }
+            }
+        }
+        if whole && started_on_word && class(end - 1) != 0 {
+            // no whitespace after it, the whitespace before it (not the
+            // indent)
+            let mut ws = start;
+            while ws > ls && class(ws - 1) == 0 {
+                ws -= 1;
+            }
+            if ws > ls {
+                start = ws;
+            }
+        }
+        Some((start, end))
+    }
+
     fn handle_text_object_movement_word<'a>(
         &mut self,
         text_object: TextObjectMode,
         ed: &mut Editor<'a>,
     ) -> io::Result<()> {
         let count = self.move_count();
-        if !ed.is_cursor_at_beginning_of_word_or_line() {
-            match text_object {
-                TextObjectMode::Whole => self.move_word_ws_back(ed, 1)?,
-                TextObjectMode::Inner => self.move_word_back(ed, 1)?,
-            }
-        }
-        let mode = self.reset_curor_pos_for_command_mode(ed.cursor());
-        match mode {
-            Some(mode) => {
-                let move_type = match text_object {
-                    TextObjectMode::Whole => {
-                        self.move_word(ed, count)?;
-                        MoveType::Exclusive
-                    }
-                    TextObjectMode::Inner => {
-                        if self.count > 1 {
-                            self.move_word_ws_is_word(ed, count)?;
-                        } else {
-                            self.move_to_end_of_word(ed, count)?;
-                        }
-                        MoveType::Inclusive
-                    }
-                };
-                self.pop_mode_after_movement(move_type, ed)?;
-                if let Mode::Yank(before) = mode {
-                    ed.move_cursor_to(before)
-                } else {
-                    Ok(())
-                }
+        let whole = matches!(text_object, TextObjectMode::Whole);
+        let Some((start, end)) = self.word_object_range(ed, whole, count) else {
+            return self.normal_mode_abort(ed);
+        };
+        match self.reset_curor_pos_for_command_mode(start) {
+            Some(_) => {
+                ed.move_cursor_to(end)?;
+                self.pop_mode_after_movement(MoveType::Exclusive, ed)?;
+                // the cursor at the start (also for a yank)
+                ed.move_cursor_to(start)
             }
             None => self.normal_mode_abort(ed),
         }
     }
 
-    fn move_word_ws_is_word(&self, ed: &mut Editor, count: usize) -> io::Result<()> {
-        self.vi_move_word(ed, ViMoveMode::Keyword, ViMoveDir::Right, count, true)
-    }
-
     fn move_word(&self, ed: &mut Editor, count: usize) -> io::Result<()> {
-        self.vi_move_word(ed, ViMoveMode::Keyword, ViMoveDir::Right, count, false)
+        self.vi_move_word(ed, ViMoveMode::Keyword, ViMoveDir::Right, count)
     }
 
     fn move_word_ws(&self, ed: &mut Editor, count: usize) -> io::Result<()> {
-        self.vi_move_word(ed, ViMoveMode::Whitespace, ViMoveDir::Right, count, false)
+        self.vi_move_word(ed, ViMoveMode::Whitespace, ViMoveDir::Right, count)
     }
 
     fn move_to_end_of_word_back(&self, ed: &mut Editor, count: usize) -> io::Result<()> {
-        self.vi_move_word(ed, ViMoveMode::Keyword, ViMoveDir::Left, count, false)
+        self.vi_move_word(ed, ViMoveMode::Keyword, ViMoveDir::Left, count)
     }
 
     fn move_to_end_of_word_ws_back(&self, ed: &mut Editor, count: usize) -> io::Result<()> {
-        self.vi_move_word(ed, ViMoveMode::Whitespace, ViMoveDir::Left, count, false)
+        self.vi_move_word(ed, ViMoveMode::Whitespace, ViMoveDir::Left, count)
     }
 
     fn vi_move_word(
@@ -1512,86 +2063,35 @@ impl Vi {
         move_mode: ViMoveMode,
         direction: ViMoveDir,
         count: usize,
-        ws_included_in_count: bool,
     ) -> io::Result<()> {
-        #[derive(Clone, Copy)]
-        enum State {
-            Whitespace,
-            Keyword,
-            NonKeyword,
-        }
-
+        let big = move_mode == ViMoveMode::Whitespace;
         let mut cursor = ed.cursor();
         'repeat: for _ in 0..count {
             let buf = ed.current_buffer();
-            let mut state = match buf.grapheme_after(cursor) {
+            // the class of the word the cursor is on (0 on whitespace)
+            let mut class = match buf.grapheme_after(cursor) {
                 None => break,
-                Some(str) => match str {
-                    str if str.trim().is_empty() => State::Whitespace,
-                    str if self.keyword_rule.is_vi_keyword(str) => State::Keyword,
-                    _ => State::NonKeyword,
-                },
+                Some(str) => self.char_class(str, big),
             };
 
             while direction.advance(&mut cursor, buf.num_graphemes()) {
-                let str = match buf.grapheme_after(cursor) {
-                    Some(str) => str,
-                    _ => break 'repeat,
+                let Some(str) = buf.grapheme_after(cursor) else {
+                    break 'repeat;
                 };
-
-                // if ws_included_in_count is true we want to make sure we treat
-                // any contiguous string of whitespace appropriately towards
-                // the overall count, this means that at (NonKeyWord and Keyword)
-                // to Whitespace boundaries we need to break so the count loop
-                // increments one more time. The default behavior just cycles
-                // through Whitespace.
-                match state {
-                    State::Whitespace => match str {
-                        str if str.trim().is_empty() => {}
-                        _ => {
-                            break;
-                        }
-                    },
-                    State::Keyword => match str {
-                        str if str.trim().is_empty() => {
-                            if ws_included_in_count {
-                                break;
-                            } else {
-                                state = State::Whitespace
-                            }
-                        }
-                        str if move_mode == ViMoveMode::Keyword
-                            && !self.keyword_rule.is_vi_keyword(str) =>
-                        {
-                            break
-                        }
-                        _ => {}
-                    },
-                    State::NonKeyword => match str {
-                        str if str.trim().is_empty() => {
-                            if ws_included_in_count {
-                                break;
-                            } else {
-                                state = State::Whitespace
-                            }
-                        }
-                        str if move_mode == ViMoveMode::Keyword
-                            && self.keyword_rule.is_vi_keyword(str) =>
-                        {
-                            break
-                        }
-                        _ => {}
-                    },
+                let c = self.char_class(str, big);
+                if class == 0 {
+                    // the next word, an empty line is a word (vim)
+                    if c != 0 || is_empty_line(buf, cursor) {
+                        break;
+                    }
+                } else if c == 0 {
+                    class = 0;
+                } else if c != class {
+                    break;
                 }
             }
         }
 
-        // default positioning of cursor when moving in this manner ends one
-        // position to the left of the desired positioning in vi when moving
-        // and treating whitespace as words for the purposed of text objects.
-        if ws_included_in_count && count > 0 {
-            cursor -= 1;
-        }
         ed.move_cursor_to(cursor)
     }
 
@@ -1618,58 +2118,28 @@ impl Vi {
         direction: ViMoveDir,
         count: usize,
     ) -> io::Result<()> {
-        enum State {
-            Whitespace,
-            EndOnWord,
-            EndOnOther,
-            EndOnWhitespace,
-        }
-
+        let big = move_mode == ViMoveMode::Whitespace;
         let mut cursor = ed.cursor();
         'repeat: for _ in 0..count {
             let buf = ed.current_buffer();
-            let mut state = State::Whitespace;
+            // the class of the word found (0 before it, on whitespace)
+            let mut class = 0;
 
             while direction.advance(&mut cursor, buf.num_graphemes()) {
-                let str = match buf.grapheme_after(cursor) {
-                    Some(c) => c,
-                    _ => break 'repeat,
+                let Some(str) = buf.grapheme_after(cursor) else {
+                    break 'repeat;
                 };
-
-                match state {
-                    State::Whitespace => match str {
-                        // skip initial whitespace
-                        str if str.trim().is_empty() => {}
-                        // if we are in keyword mode and found a keyword, stop on word
-                        str if move_mode == ViMoveMode::Keyword
-                            && self.keyword_rule.is_vi_keyword(str) =>
-                        {
-                            state = State::EndOnWord;
-                        }
-                        // not in keyword mode, stop on whitespace
-                        _ if move_mode == ViMoveMode::Whitespace => {
-                            state = State::EndOnWhitespace;
-                        }
-                        // in keyword mode, found non-whitespace non-keyword, stop on anything
-                        _ => {
-                            state = State::EndOnOther;
-                        }
-                    },
-                    State::EndOnWord if !self.keyword_rule.is_vi_keyword(str) => {
-                        direction.go_back(&mut cursor, buf.num_graphemes());
+                let c = self.char_class(str, big);
+                if class == 0 {
+                    // b stops on an empty line, it is a word (vim)
+                    if direction == ViMoveDir::Left && is_empty_line(buf, cursor) {
                         break;
                     }
-                    State::EndOnWhitespace if str.trim().is_empty() => {
-                        direction.go_back(&mut cursor, buf.num_graphemes());
-                        break;
-                    }
-                    State::EndOnOther
-                        if str.trim().is_empty() || self.keyword_rule.is_vi_keyword(str) =>
-                    {
-                        direction.go_back(&mut cursor, buf.num_graphemes());
-                        break;
-                    }
-                    _ => {}
+                    class = c;
+                } else if c != class {
+                    // the end (start) of the word
+                    direction.go_back(&mut cursor, buf.num_graphemes());
+                    break;
                 }
             }
         }
@@ -1679,8 +2149,89 @@ impl Vi {
 }
 
 impl KeyMap for Vi {
-    fn handle_key_core<'a>(&mut self, key: Key, ed: &mut Editor<'a>) -> io::Result<()> {
+    fn after_newline<'a>(&mut self, _editor: &mut Editor<'a>) {
+        // Part of the insert that . (and a count) repeats.
+        if self.mode() == Mode::Insert {
+            self.last_command.push(Key::new(KeyCode::Char('\n')));
+        }
+    }
+
+    fn overrides_key(&self, key: Key, editor: &Editor<'_>) -> bool {
+        // Ctrl-R is redo in normal mode (history search in insert mode or to
+        // continue a search).
+        (key == Key::new_mod(KeyCode::Char('r'), KeyMod::Ctrl)
+            && self.mode() == Mode::Normal
+            && !editor.is_searching())
+            // Enter or Tab while a command is pending (r, d, c, y, f...) is
+            // part of the command (r<Enter> splits the line, f<Tab> finds a
+            // tab, an operator aborts), not a newline or completion.
+            || ((key == Key::new(KeyCode::Char('\n'))
+                || key == Key::new(KeyCode::Char('\t'))
+                || key == Key::new_mod(KeyCode::Char('\n'), KeyMod::Alt))
+                && !matches!(self.mode(), Mode::Normal | Mode::Insert))
+    }
+
+    fn before_newline<'a>(&mut self, editor: &mut Editor<'a>) {
+        if self.mode() == Mode::Insert {
+            self.start_insert_after_movement(editor);
+        }
+    }
+
+    fn handle_paste<'a>(
+        &mut self,
+        text: &str,
+        editor: &mut Editor<'a>,
+        _handler: &mut dyn Completer,
+    ) -> io::Result<()> {
+        // Pasted text is not part of the esc sequence.
+        self.esc_sequence_start = None;
         match self.mode() {
+            Mode::Insert => {
+                self.start_insert_after_movement(editor);
+                // Part of the insert that . (and a count) repeats.
+                self.last_command.extend(
+                    util::clean_paste(text)
+                        .chars()
+                        .map(|c| Key::new(KeyCode::Char(c))),
+                );
+            }
+            Mode::Normal => self.count = 0,
+            // A pending command (d, c, y, r, f...) is aborted.
+            _ => self.normal_mode_abort(editor)?,
+        }
+        editor.skip_completions_hint();
+        editor.insert_pasted(text)?;
+        editor.flush()
+    }
+
+    fn handle_key_core<'a>(&mut self, key: Key, ed: &mut Editor<'a>) -> io::Result<()> {
+        // j and k keep the column (also with a count, after h or l that did not
+        // move and after a command that failed, f with a char that is not
+        // there, but not a text object), any other command starts from the
+        // cursor's (vim), $ from the end of the line
+        let normal = self.mode() == Mode::Normal;
+        let (cursor, text_object) = (ed.cursor(), matches!(self.mode(), Mode::TextObject(_)));
+        let sideways = normal
+            && matches!(
+                key.code,
+                KeyCode::Char('h' | 'l' | ' ')
+                    | KeyCode::Left
+                    | KeyCode::Right
+                    | KeyCode::Backspace
+            );
+        let vertical = key.mods.is_none()
+            && (sideways
+                || matches!(
+                    key.code,
+                    KeyCode::Char('j' | 'k' | '1'..='9') | KeyCode::Up | KeyCode::Down
+                )
+                || (self.count > 0 && key.code == KeyCode::Char('0'))
+                || (normal && key.code == KeyCode::Char('$')));
+        self.aborted = false;
+        if ed.current_buffer().num_graphemes() > 0 {
+            self.no_lines = false;
+        }
+        let res = match self.mode() {
             Mode::Normal => self.handle_key_normal(key, ed),
             Mode::Insert => self.handle_key_insert(key, ed),
             Mode::Replace => self.handle_key_replace(key, ed),
@@ -1689,7 +2240,13 @@ impl KeyMap for Vi {
             Mode::G => self.handle_key_g(key, ed),
             Mode::TextObject(prev) => self.handle_key_text_object(key, prev, ed),
             Mode::Tilde => unreachable!(),
+        };
+        let pending = !matches!(self.mode(), Mode::Normal | Mode::Insert);
+        let failed = self.aborted && !text_object;
+        if (!vertical || (sideways && ed.cursor() != cursor)) && !pending && !failed {
+            ed.forget_column();
         }
+        res
     }
 
     fn init<'a>(&mut self, ed: &mut Editor<'a>) {
@@ -1705,6 +2262,10 @@ impl KeyMap for Vi {
         self.last_count = 0;
         self.movement_reset = false;
         self.last_char_movement = None;
+        self.esc_sequence_start = None;
+        self.aborted = false;
+        self.text_object = false;
+        self.no_lines = false;
         // since we start in insert mode, we need to start an undo group
         ed.current_buffer_mut().start_undo_group();
         let _ = self.set_editor_mode(ed);
@@ -6748,7 +7309,8 @@ mod tests {
         .unwrap();
         ed.insert_str_after_cursor("abc\u{938}\u{94d}\u{924}\u{947}abc")
             .unwrap();
-        assert_eq!(super::find_char(ed.current_buffer(), 0, 'a', 2), Some(5));
+        // The conjunct is a single grapheme (since Unicode 15.1).
+        assert_eq!(super::find_char(ed.current_buffer(), 0, 'a', 2), Some(4));
     }
 
     #[test]
@@ -6855,9 +7417,14 @@ mod tests {
         .unwrap();
         ed.insert_str_after_cursor("abc\u{938}\u{94d}\u{924}\u{947}abc")
             .unwrap();
+        // The conjunct is a single grapheme (since Unicode 15.1).
+        assert_eq!(
+            super::find_char_rev(ed.current_buffer(), 4, 'a', 1),
+            Some(0)
+        );
         assert_eq!(
             super::find_char_rev(ed.current_buffer(), 5, 'a', 1),
-            Some(0)
+            Some(4)
         );
     }
 
@@ -6975,9 +7542,15 @@ mod tests {
             ]
             .iter(),
         );
-        // Ctrl-r taken by incremental search so do this manually.
-        map.handle_redo(&mut ed).unwrap();
-        map.handle_redo(&mut ed).unwrap();
+        simulate_keys(
+            &mut map,
+            &mut ed,
+            [
+                Key::new_mod(KeyCode::Char('r'), KeyMod::Ctrl),
+                Key::new_mod(KeyCode::Char('r'), KeyMod::Ctrl),
+            ]
+            .iter(),
+        );
         assert_eq!(ed.cursor(), 4);
         assert_eq!(String::from(ed), "abcde");
     }
@@ -7748,7 +8321,7 @@ mod tests {
             &mut ed,
             &mut EmptyCompleter,
         );
-        assert_eq!(res.is_ok(), true);
+        assert!(res.is_ok());
         assert_eq!(ed.current_buffer().to_string(), "not empt".to_string());
     }
 
@@ -8341,5 +8914,305 @@ mod tests {
         );
         assert_eq!(ed.cursor(), 1);
         assert_eq!(String::from(ed), "()");
+    }
+
+    /// Run f with a new editor and Vi keymap (with a jk esc sequence).
+    fn with_vi_esc_seq(f: impl FnOnce(&mut Vi, &mut Editor)) {
+        let mut history = History::new();
+        let mut out = Vec::new();
+        let mut buf = String::with_capacity(512);
+        let rules = DefaultEditorRules::default();
+        let mut ed = Editor::new(
+            &mut out,
+            Prompt::from("prompt"),
+            None,
+            &mut history,
+            &mut buf,
+            &rules,
+        )
+        .unwrap();
+        let mut map = Vi::new();
+        map.init(&mut ed);
+        map.set_esc_sequence('j', 'k', 1000u32);
+        f(&mut map, &mut ed);
+    }
+
+    fn chars(s: &str) -> Vec<KeyCode> {
+        s.chars().map(KeyCode::Char).collect()
+    }
+
+    #[test]
+    fn vi_esc_sequence_typed() {
+        with_vi_esc_seq(|map, ed| {
+            simulate_key_codes(map, ed, chars("abcjk").iter());
+            assert_eq!(map.mode(), Mode::Normal);
+            assert_eq!(ed.current_buffer().to_string(), "abc");
+            // Normal mode now, x deletes the c.
+            simulate_key_codes(map, ed, chars("x").iter());
+            assert_eq!(ed.current_buffer().to_string(), "ab");
+        });
+    }
+
+    #[test]
+    fn vi_esc_sequence_pasted() {
+        // Issue #16, a jk in pasted text does not leave insert mode.
+        with_vi_esc_seq(|map, ed| {
+            ed.set_input_pending(true);
+            simulate_key_codes(map, ed, chars("abjkcd").iter());
+            ed.set_input_pending(false);
+            assert_eq!(map.mode(), Mode::Insert);
+            assert_eq!(ed.current_buffer().to_string(), "abjkcd");
+        });
+        // The paste ends with jk (the k is the last key, nothing is pending
+        // when it is read but the j was pasted).
+        with_vi_esc_seq(|map, ed| {
+            ed.set_input_pending(true);
+            simulate_key_codes(map, ed, chars("abj").iter());
+            ed.set_input_pending(false);
+            simulate_key_codes(map, ed, chars("k").iter());
+            assert_eq!(map.mode(), Mode::Insert);
+            assert_eq!(ed.current_buffer().to_string(), "abjk");
+        });
+    }
+
+    #[test]
+    fn vi_esc_sequence_interrupted() {
+        with_vi_esc_seq(|map, ed| {
+            // Another key between j and k.
+            simulate_key_codes(map, ed, chars("ajxk").iter());
+            assert_eq!(map.mode(), Mode::Insert);
+            assert_eq!(ed.current_buffer().to_string(), "ajxk");
+            // Backspace between j and k.
+            simulate_key_codes(map, ed, [KeyCode::Char('j'), KeyCode::Backspace].iter());
+            simulate_key_codes(map, ed, chars("k").iter());
+            assert_eq!(map.mode(), Mode::Insert);
+            assert_eq!(ed.current_buffer().to_string(), "ajxkk");
+        });
+    }
+
+    #[test]
+    fn vi_esc_sequence_timeout() {
+        let mut history = History::new();
+        let mut out = Vec::new();
+        let mut buf = String::with_capacity(512);
+        let rules = DefaultEditorRules::default();
+        let mut ed = Editor::new(
+            &mut out,
+            Prompt::from("prompt"),
+            None,
+            &mut history,
+            &mut buf,
+            &rules,
+        )
+        .unwrap();
+        let mut map = Vi::new();
+        map.init(&mut ed);
+        map.set_esc_sequence('j', 'k', 1u32);
+        simulate_key_codes(&mut map, &mut ed, chars("j").iter());
+        std::thread::sleep(Duration::from_millis(20));
+        simulate_key_codes(&mut map, &mut ed, chars("k").iter());
+        assert_eq!(map.mode(), Mode::Insert);
+        assert_eq!(ed.current_buffer().to_string(), "jk");
+    }
+
+    #[test]
+    fn vi_esc_sequence_with_count() {
+        // The esc sequence with a count deleted count chars and repeated the j.
+        with_vi_esc_seq(|map, ed| {
+            simulate_key_codes(map, ed, [KeyCode::Esc].iter());
+            simulate_key_codes(map, ed, chars("3iabjk").iter());
+            assert_eq!(map.mode(), Mode::Normal);
+            assert_eq!(ed.current_buffer().to_string(), "ababab");
+        });
+        with_vi_esc_seq(|map, ed| {
+            simulate_key_codes(map, ed, chars("xyz").iter());
+            simulate_key_codes(map, ed, [KeyCode::Esc].iter());
+            simulate_key_codes(map, ed, chars("03ijk").iter());
+            assert_eq!(ed.current_buffer().to_string(), "xyz");
+        });
+    }
+
+    #[test]
+    fn vi_esc_sequence_undo() {
+        // The removed j was not recorded so undo removed the wrong char.
+        with_vi_esc_seq(|map, ed| {
+            simulate_key_codes(map, ed, chars("abcd").iter());
+            simulate_key_codes(map, ed, [KeyCode::Esc].iter());
+            // Insert "xy" between b and c.
+            simulate_key_codes(map, ed, chars("0lixyjk").iter());
+            assert_eq!(ed.current_buffer().to_string(), "axybcd");
+            simulate_key_codes(map, ed, chars("u").iter());
+            assert_eq!(ed.current_buffer().to_string(), "abcd");
+            simulate_keys(
+                map,
+                ed,
+                [Key::new_mod(KeyCode::Char('r'), KeyMod::Ctrl)].iter(),
+            );
+            assert_eq!(ed.current_buffer().to_string(), "axybcd");
+        });
+    }
+
+    #[test]
+    fn vi_esc_sequence_keeps_register_and_repeat() {
+        with_vi_esc_seq(|map, ed| {
+            simulate_key_codes(map, ed, chars("word").iter());
+            simulate_key_codes(map, ed, [KeyCode::Esc].iter());
+            // Yank the line, then insert with the esc sequence.
+            simulate_key_codes(map, ed, chars("yyA!jk").iter());
+            assert_eq!(ed.current_buffer().to_string(), "word!");
+            // Repeat the last insert (A!), the j is not part of it.
+            simulate_key_codes(map, ed, chars(".").iter());
+            assert_eq!(ed.current_buffer().to_string(), "word!!");
+            // Paste is the yanked line (on a line of its own), not the j.
+            simulate_key_codes(map, ed, chars("p").iter());
+            assert_eq!(ed.current_buffer().to_string(), "word!!\nword");
+            // . repeats the paste.
+            simulate_key_codes(map, ed, chars(".").iter());
+            assert_eq!(ed.current_buffer().to_string(), "word!!\nword\nword");
+        });
+    }
+
+    #[test]
+    fn vi_esc_sequence_after_autosuggestion() {
+        // Accepting an autosuggestion (handled outside of the keymap) between
+        // j and k used to delete the last char of the suggestion.
+        let mut history = History::new();
+        history.push("abjXYZ").unwrap();
+        let mut out = Vec::new();
+        let mut buf = String::with_capacity(512);
+        let rules = DefaultEditorRules::default();
+        let mut ed = Editor::new(
+            &mut out,
+            Prompt::from("prompt"),
+            None,
+            &mut history,
+            &mut buf,
+            &rules,
+        )
+        .unwrap();
+        let mut map = Vi::new();
+        map.init(&mut ed);
+        map.set_esc_sequence('j', 'k', 1000u32);
+        simulate_key_codes(&mut map, &mut ed, chars("abj").iter());
+        simulate_keys(
+            &mut map,
+            &mut ed,
+            [Key::new_mod(KeyCode::Char('f'), KeyMod::Ctrl)].iter(),
+        );
+        assert_eq!(ed.current_buffer().to_string(), "abjXYZ");
+        simulate_key_codes(&mut map, &mut ed, chars("k").iter());
+        assert_eq!(map.mode(), Mode::Insert);
+        assert_eq!(ed.current_buffer().to_string(), "abjXYZk");
+    }
+
+    #[test]
+    fn vi_esc_sequence_not_in_replay() {
+        // Repeating an insert containing a pasted jk replays it, the replayed
+        // keys are not typed so jk is not the esc sequence.
+        with_vi_esc_seq(|map, ed| {
+            ed.set_input_pending(true);
+            simulate_key_codes(map, ed, chars("ajkb").iter());
+            ed.set_input_pending(false);
+            simulate_key_codes(map, ed, [KeyCode::Esc].iter());
+            simulate_key_codes(map, ed, chars(".").iter());
+            assert_eq!(map.mode(), Mode::Normal);
+            assert_eq!(ed.current_buffer().to_string(), "ajkajkbb");
+        });
+        // Same with a count.
+        with_vi_esc_seq(|map, ed| {
+            simulate_key_codes(map, ed, [KeyCode::Esc].iter());
+            simulate_key_codes(map, ed, chars("3i").iter());
+            ed.set_input_pending(true);
+            simulate_key_codes(map, ed, chars("j").iter());
+            ed.set_input_pending(false);
+            simulate_key_codes(map, ed, chars("k").iter());
+            simulate_key_codes(map, ed, [KeyCode::Esc].iter());
+            assert_eq!(map.mode(), Mode::Normal);
+            assert_eq!(ed.current_buffer().to_string(), "jkjkjk");
+        });
+    }
+
+    #[test]
+    fn vi_ctrl_r_continues_search() {
+        // Ctrl-R after Esc during a history search goes to the next match (it
+        // is redo in normal mode otherwise).
+        let mut history = History::new();
+        history.push("ab one").unwrap();
+        history.push("ab two").unwrap();
+        let mut out = Vec::new();
+        let mut buf = String::with_capacity(512);
+        let rules = DefaultEditorRules::default();
+        let mut ed = Editor::new(
+            &mut out,
+            Prompt::from("prompt"),
+            None,
+            &mut history,
+            &mut buf,
+            &rules,
+        )
+        .unwrap();
+        let mut map = Vi::new();
+        map.init(&mut ed);
+        let ctrl_r = Key::new_mod(KeyCode::Char('r'), KeyMod::Ctrl);
+        simulate_keys(&mut map, &mut ed, [ctrl_r].iter());
+        simulate_key_codes(&mut map, &mut ed, chars("ab").iter());
+        simulate_key_codes(&mut map, &mut ed, [KeyCode::Esc].iter());
+        assert!(ed.is_searching());
+        simulate_keys(&mut map, &mut ed, [ctrl_r].iter());
+        assert!(ed.handle_newline().unwrap());
+        assert_eq!(String::from(ed), "ab one");
+    }
+
+    #[test]
+    fn huge_count_is_capped() {
+        let mut out = Vec::new();
+        let mut history = History::new();
+        let mut buf = String::with_capacity(512);
+        let rules = DefaultEditorRules::default();
+        let mut ed = Editor::new(
+            &mut out,
+            Prompt::from("prompt"),
+            None,
+            &mut history,
+            &mut buf,
+            &rules,
+        )
+        .unwrap();
+        let mut map = Vi::new();
+        map.init(&mut ed);
+        ed.insert_str_after_cursor("ab").unwrap();
+        let nines = || std::iter::repeat_n(KeyCode::Char('9'), 20);
+
+        // a 20 digit count (more than u32) before p
+        let mut keys = vec![
+            KeyCode::Esc,
+            KeyCode::Char('0'),
+            KeyCode::Char('y'),
+            KeyCode::Char('l'),
+        ];
+        keys.extend(nines());
+        keys.push(KeyCode::Char('p'));
+        simulate_key_codes(&mut map, &mut ed, keys.iter());
+        assert_eq!(ed.current_buffer().num_graphemes(), 2 + MAX_COUNT as usize);
+        simulate_key_codes(&mut map, &mut ed, [KeyCode::Char('u')].iter());
+        assert_eq!(ed.current_buffer().to_string(), "ab");
+
+        // a count typed after an operator (2d<count>)
+        let mut keys = vec![KeyCode::Char('2'), KeyCode::Char('d')];
+        keys.extend(nines());
+        simulate_key_codes(&mut map, &mut ed, keys.iter());
+        assert_eq!(map.count, MAX_COUNT);
+        simulate_key_codes(&mut map, &mut ed, [KeyCode::Esc].iter());
+
+        // a counted insert, repeated with the display held: drawn once at
+        // the end
+        let keys = [
+            KeyCode::Char('3'),
+            KeyCode::Char('i'),
+            KeyCode::Char('x'),
+            KeyCode::Esc,
+        ];
+        simulate_key_codes(&mut map, &mut ed, keys.iter());
+        assert_eq!(ed.current_buffer().to_string(), "axxxb");
     }
 }

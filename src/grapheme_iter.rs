@@ -1,71 +1,60 @@
-#[derive(Debug)]
+//! Iterator over a range of the grapheme clusters of a [`Buffer`](crate::Buffer).
+
+/// Iterates over the grapheme clusters `[start, end)` of a string, given the
+/// byte offset of every grapheme in it.
+///
+/// Created by the `range_graphemes*` methods of [`Buffer`](crate::Buffer).
+/// Out of range bounds are clamped, so an empty or inverted range is empty.
+#[derive(Debug, Clone, Default)]
 pub struct GraphemeIter<'a> {
     data: &'a str,
     offsets: &'a [usize],
-    curr_grapheme: usize,
-    curr_grapheme_back: isize,
+    // Next grapheme to return from the front.
+    front: usize,
+    // One past the next grapheme to return from the back.
+    back: usize,
+    // The full range, for slice().
     min_grapheme: usize,
     max_grapheme: usize,
 }
 
-impl<'a> Default for GraphemeIter<'a> {
-    fn default() -> Self {
-        GraphemeIter {
-            data: "",
-            offsets: &[],
-            curr_grapheme: 0,
-            curr_grapheme_back: -1,
-            min_grapheme: 0,
-            max_grapheme: 0,
-        }
-    }
-}
-
 impl<'a> GraphemeIter<'a> {
-    pub fn new(
-        data: &'a str,
-        offsets: &'a [usize],
-        curr_grapheme: usize,
-        max_grapheme: usize,
-    ) -> Self {
+    /// Iterator over graphemes `start..end` of `data`, `offsets` holds the byte
+    /// offset of each grapheme in data.
+    pub(crate) fn new(data: &'a str, offsets: &'a [usize], start: usize, end: usize) -> Self {
+        let max_grapheme = end.min(offsets.len());
+        let min_grapheme = start.min(max_grapheme);
         GraphemeIter {
             data,
             offsets,
-            curr_grapheme,
-            curr_grapheme_back: max_grapheme as isize - 1,
-            min_grapheme: curr_grapheme,
+            front: min_grapheme,
+            back: max_grapheme,
+            min_grapheme,
             max_grapheme,
         }
     }
 
-    pub fn slice(&self) -> &'a str {
-        let min = if self.min_grapheme == 0 {
-            None
-        } else {
-            Some(self.offsets[self.min_grapheme])
-        };
-        let max = if self.max_grapheme == self.offsets.len() {
-            None
-        } else {
-            Some(self.offsets[self.max_grapheme])
-        };
-        match (min, max) {
-            (None, None) => self.data,
-            (Some(start), None) => &self.data[start..],
-            (None, Some(end)) => &self.data[..end],
-            (Some(start), Some(end)) => &self.data[start..end],
-        }
+    /// Byte offset of grapheme idx (the end of data for one past the last).
+    fn byte_offset(&self, idx: usize) -> usize {
+        self.offsets.get(idx).copied().unwrap_or(self.data.len())
     }
 
+    fn grapheme(&self, idx: usize) -> &'a str {
+        let data: &'a str = self.data;
+        &data[self.byte_offset(idx)..self.byte_offset(idx + 1)]
+    }
+
+    /// The whole range (independent of iteration) as a string slice.
+    pub fn slice(&self) -> &'a str {
+        let data: &'a str = self.data;
+        &data[self.byte_offset(self.min_grapheme)..self.byte_offset(self.max_grapheme)]
+    }
+
+    /// The grapheme at index idx (an index into the whole string, not the
+    /// range), None if idx is outside of the range.
     pub fn get(&self, idx: usize) -> Option<&'a str> {
-        if idx < self.max_grapheme {
-            let start = self.offsets[idx];
-            if idx + 1 == self.max_grapheme {
-                Some(&self.data[start..])
-            } else {
-                let end = self.offsets[idx + 1];
-                Some(&self.data[start..end])
-            }
+        if idx >= self.min_grapheme && idx < self.max_grapheme {
+            Some(self.grapheme(idx))
         } else {
             None
         }
@@ -74,11 +63,7 @@ impl<'a> GraphemeIter<'a> {
 
 impl<'a> From<GraphemeIter<'a>> for String {
     fn from(g_iter: GraphemeIter) -> Self {
-        let mut str = String::new();
-        for g in g_iter {
-            str.push_str(g);
-        }
-        str
+        g_iter.slice().to_string()
     }
 }
 
@@ -86,250 +71,168 @@ impl<'a> Iterator for GraphemeIter<'a> {
     type Item = &'a str;
 
     fn next(&mut self) -> Option<Self::Item> {
-        if self.offsets.is_empty() || self.curr_grapheme > self.curr_grapheme_back as usize {
-            //base case we've iterated over the edge or the buffer is empty.
-            None
+        if self.front < self.back {
+            let g = self.grapheme(self.front);
+            self.front += 1;
+            Some(g)
         } else {
-            let start = self.offsets[self.curr_grapheme];
-            self.curr_grapheme += 1;
-
-            if self.curr_grapheme as isize == self.curr_grapheme_back + 1 {
-                // if cursor is at end of iter
-                if self.curr_grapheme == self.offsets.len() {
-                    // take care to slice properly if at proper end of self.data
-                    Some(&self.data[start..])
-                } else {
-                    let end = self.offsets[self.curr_grapheme_back as usize + 1];
-                    Some(&self.data[start..end])
-                }
-            } else {
-                // somewhere in the middle
-                let end = self.offsets[self.curr_grapheme];
-                Some(&self.data[start..end])
-            }
+            None
         }
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let len = self.back - self.front;
+        (len, Some(len))
     }
 }
 
-impl<'a> DoubleEndedIterator for GraphemeIter<'a> {
+impl DoubleEndedIterator for GraphemeIter<'_> {
     fn next_back(&mut self) -> Option<Self::Item> {
-        if self.offsets.is_empty() || self.curr_grapheme_back < self.curr_grapheme as isize {
-            // base case we've run past the min or the buffer is empty.
-            None
+        if self.front < self.back {
+            self.back -= 1;
+            Some(self.grapheme(self.back))
         } else {
-            let start = self.offsets[self.curr_grapheme_back as usize];
-            if self.curr_grapheme_back as usize == self.max_grapheme - 1 {
-                // first iteration
-                if self.max_grapheme == self.offsets.len() {
-                    // take care to slice properly if at proper end of self.data
-                    self.curr_grapheme_back -= 1;
-                    Some(&self.data[start..])
-                } else {
-                    let max_char = self.offsets[self.curr_grapheme_back as usize + 1];
-                    self.curr_grapheme_back -= 1;
-                    Some(&self.data[start..max_char])
-                }
-            } else if self.curr_grapheme_back == self.curr_grapheme as isize {
-                // last iteration
-                let end = self.offsets[self.curr_grapheme_back as usize + 1];
-                self.curr_grapheme_back -= 1;
-                if self.curr_grapheme == 0 {
-                    // take care to slice properly if at proper end of self.data
-                    Some(&self.data[..end])
-                } else {
-                    Some(&self.data[start..end])
-                }
-            } else {
-                // somewhere in the middle
-                let end = self.offsets[self.curr_grapheme_back as usize + 1];
-                self.curr_grapheme_back -= 1;
-                Some(&self.data[start..end])
-            }
+            None
         }
     }
 }
 
-impl<'a> ExactSizeIterator for GraphemeIter<'a> {
-    fn len(&self) -> usize {
-        if self.curr_grapheme as isize > self.curr_grapheme_back {
-            0
-        } else {
-            (self.curr_grapheme_back - self.curr_grapheme as isize + 1) as usize
-        }
-    }
-}
+impl ExactSizeIterator for GraphemeIter<'_> {}
+
+impl std::iter::FusedIterator for GraphemeIter<'_> {}
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    const BASE: &str = "012\u{924}\u{947}345";
+    const OFFSETS: &[usize] = &[0, 1, 2, 3, 9, 10, 11];
+
     #[test]
     fn test_get() {
-        let base: String = String::from("012\u{924}\u{947}345");
-        let offsets: Vec<usize> = vec![0, 1, 2, 3, 9, 10, 11];
-        let gs = GraphemeIter::new(&base, &offsets, 0, 7);
+        let gs = GraphemeIter::new(BASE, OFFSETS, 0, 7);
         assert_eq!("5", gs.get(6).unwrap());
         assert_eq!("\u{924}\u{947}", gs.get(3).unwrap());
+        assert_eq!(None, gs.get(7));
+        let gs = GraphemeIter::new(BASE, OFFSETS, 2, 4);
+        assert_eq!(None, gs.get(1));
+        assert_eq!("2", gs.get(2).unwrap());
+        assert_eq!("\u{924}\u{947}", gs.get(3).unwrap());
+        assert_eq!(None, gs.get(4));
     }
 
     #[test]
     fn test_slices() {
-        let base: String = String::from("012\u{924}\u{947}345");
-        let offsets: Vec<usize> = vec![0, 1, 2, 3, 9, 10, 11];
-        let true_min_artificial_max = GraphemeIter::new(&base, &offsets, 0, 6);
+        let true_min_artificial_max = GraphemeIter::new(BASE, OFFSETS, 0, 6);
         assert_eq!("012\u{924}\u{947}34", true_min_artificial_max.slice());
 
-        let true_min_and_max = GraphemeIter::new(&base, &offsets, 0, 7);
+        let true_min_and_max = GraphemeIter::new(BASE, OFFSETS, 0, 7);
         assert_eq!("012\u{924}\u{947}345", true_min_and_max.slice());
 
-        let artificial_min_and_true_max = GraphemeIter::new(&base, &offsets, 2, 7);
+        let artificial_min_and_true_max = GraphemeIter::new(BASE, OFFSETS, 2, 7);
         assert_eq!("2\u{924}\u{947}345", artificial_min_and_true_max.slice());
 
-        let artificial_min_and_max = GraphemeIter::new(&base, &offsets, 2, 4);
+        let artificial_min_and_max = GraphemeIter::new(BASE, OFFSETS, 2, 4);
         assert_eq!("2\u{924}\u{947}", artificial_min_and_max.slice());
 
-        let one_grapheme = GraphemeIter::new(&base, &offsets, 3, 4);
+        let one_grapheme = GraphemeIter::new(BASE, OFFSETS, 3, 4);
         assert_eq!("\u{924}\u{947}", one_grapheme.slice());
 
-        let no_graphemes = GraphemeIter::new(&base, &offsets, 3, 3);
+        let no_graphemes = GraphemeIter::new(BASE, OFFSETS, 3, 3);
         assert_eq!("", no_graphemes.slice());
     }
 
     #[test]
     fn test_iterate() {
-        let expected_str: String = String::from("012\u{924}\u{947}345");
-        let offsets: Vec<usize> = vec![0, 1, 2, 3, 9, 10, 11];
-        let gs = GraphemeIter::new(&expected_str, &offsets, 0, 7);
-        let gs2 = GraphemeIter::new(&expected_str, &offsets, 0, 7);
-        let mut actual_str = String::with_capacity(12);
-        for f in gs {
-            actual_str.push_str(f);
-        }
-        assert_eq!(expected_str, actual_str);
-        assert_eq!(expected_str, gs2.slice());
+        let gs = GraphemeIter::new(BASE, OFFSETS, 0, 7);
+        assert_eq!(BASE, gs.clone().collect::<String>());
+        assert_eq!(BASE, gs.slice());
+        assert_eq!(7, gs.count());
     }
 
     #[test]
     fn test_iterate_forward_slice() {
-        let base: String = String::from("012\u{924}\u{947}345");
-        let expected_str = String::from("\u{924}\u{947}34");
-        let offsets: Vec<usize> = vec![0, 1, 2, 3, 9, 10, 11];
-        let gs = GraphemeIter::new(&base, &offsets, 3, 6);
-        let gs2 = GraphemeIter::new(&base, &offsets, 3, 6);
-        let mut actual_str = String::with_capacity(8);
-        for f in gs {
-            actual_str.push_str(f);
-        }
-        assert_eq!(expected_str, actual_str);
-        assert_eq!(expected_str, gs2.slice());
+        let gs = GraphemeIter::new(BASE, OFFSETS, 3, 6);
+        assert_eq!("\u{924}\u{947}34", gs.clone().collect::<String>());
+        assert_eq!("\u{924}\u{947}34", gs.slice());
     }
 
     #[test]
     fn test_iterate_back() {
-        let expected_str: String = String::from("012\u{924}\u{947}345");
-        let expected_rev_str = String::from("543\u{924}\u{947}210");
-        let offsets: Vec<usize> = vec![0, 1, 2, 3, 9, 10, 11];
-        let gs = GraphemeIter::new(&expected_str, &offsets, 0, 7);
-        let gs2 = GraphemeIter::new(&expected_str, &offsets, 0, 7);
-        let mut actual_rev_str = String::with_capacity(12);
-        for x in gs.rev() {
-            actual_rev_str.push_str(x);
-        }
-        assert_eq!(expected_rev_str, actual_rev_str);
-        assert_eq!(expected_str, gs2.slice());
+        let gs = GraphemeIter::new(BASE, OFFSETS, 0, 7);
+        assert_eq!("543\u{924}\u{947}210", gs.clone().rev().collect::<String>());
+        assert_eq!(BASE, gs.slice());
     }
 
     #[test]
     fn test_iterate_backwards_slice() {
-        let expected_str: String = String::from("012\u{924}\u{947}345");
-        let expected_rev_str = String::from("43\u{924}\u{947}");
-        let expected_slice_str = String::from("\u{924}\u{947}34");
-        let offsets: Vec<usize> = vec![0, 1, 2, 3, 9, 10, 11];
-        let gs = GraphemeIter::new(&expected_str, &offsets, 3, 6);
-        let gs2 = GraphemeIter::new(&expected_str, &offsets, 3, 6);
-        let mut actual_rev_str = String::with_capacity(8);
-        for x in gs.rev() {
-            actual_rev_str.push_str(x);
-        }
-        assert_eq!(expected_rev_str, actual_rev_str);
-        assert_eq!(expected_slice_str, gs2.slice());
+        let gs = GraphemeIter::new(BASE, OFFSETS, 3, 6);
+        assert_eq!("43\u{924}\u{947}", gs.clone().rev().collect::<String>());
+        assert_eq!("\u{924}\u{947}34", gs.slice());
     }
 
     #[test]
     fn test_special_case_back_iter() {
-        let expected_str: String = String::from("012\u{924}\u{947}345");
-        let offsets: Vec<usize> = vec![0, 1, 2, 3, 9, 10, 11];
+        let mut iter = GraphemeIter::new(BASE, OFFSETS, 6, 7);
+        assert_eq!(1, iter.len());
+        assert_eq!("5", iter.next_back().unwrap());
+        assert_eq!(0, iter.len());
+        assert_eq!(None, iter.next_back());
 
-        let gs_end = GraphemeIter::new(&expected_str, &offsets, 6, 7);
-        let mut iter = gs_end.into_iter();
-        let init_len = iter.len();
-        assert_eq!(1, init_len);
-
-        let str = iter.next_back();
-        assert_eq!("5", str.unwrap());
-        let len = iter.len();
-        assert_eq!(0, len);
-
-        let gs_beg = GraphemeIter::new(&expected_str, &offsets, 0, 1);
-        let mut iter = gs_beg.into_iter();
-        let init_len = iter.len();
-        assert_eq!(1, init_len);
-
-        let str = iter.next_back();
-        assert_eq!("0", str.unwrap());
-        let len = iter.len();
-        assert_eq!(0, len);
+        let mut iter = GraphemeIter::new(BASE, OFFSETS, 0, 1);
+        assert_eq!(1, iter.len());
+        assert_eq!("0", iter.next_back().unwrap());
+        assert_eq!(0, iter.len());
+        assert_eq!(None, iter.next());
     }
 
     #[test]
     fn test_special_case_forward_iter() {
-        let expected_str: String = String::from("012\u{924}\u{947}345");
-        let offsets: Vec<usize> = vec![0, 1, 2, 3, 9, 10, 11];
+        let mut iter = GraphemeIter::new(BASE, OFFSETS, 6, 7);
+        assert_eq!(1, iter.len());
+        assert_eq!("5", iter.next().unwrap());
+        assert_eq!(0, iter.len());
 
-        let gs_end = GraphemeIter::new(&expected_str, &offsets, 6, 7);
-        let mut iter = gs_end.into_iter();
-        let init_len = iter.len();
-        assert_eq!(1, init_len);
-
-        let str = iter.next();
-        assert_eq!("5", str.unwrap());
-        let len = iter.len();
-        assert_eq!(0, len);
-
-        let gs_beg = GraphemeIter::new(&expected_str, &offsets, 0, 1);
-        let mut iter = gs_beg.into_iter();
-        let init_len = iter.len();
-        assert_eq!(1, init_len);
-
-        let str = iter.next();
-        assert_eq!("0", str.unwrap());
-        let len = iter.len();
-        assert_eq!(0, len);
+        let mut iter = GraphemeIter::new(BASE, OFFSETS, 0, 1);
+        assert_eq!(1, iter.len());
+        assert_eq!("0", iter.next().unwrap());
+        assert_eq!(0, iter.len());
+        assert_eq!(None, iter.next());
     }
 
     #[test]
     fn test_exact_size_iter() {
-        let expected_str: String = String::from("012\u{924}\u{947}345");
-        let offsets: Vec<usize> = vec![0, 1, 2, 3, 9, 10, 11];
-        let gs = GraphemeIter::new(&expected_str, &offsets, 3, 6);
-        let mut iter = gs.into_iter();
-        let init_len = iter.len();
-        assert_eq!(3, init_len);
+        let mut iter = GraphemeIter::new(BASE, OFFSETS, 3, 6);
+        assert_eq!(3, iter.len());
+        assert_eq!("4", iter.next_back().unwrap());
+        assert_eq!(2, iter.len());
+        assert_eq!("\u{924}\u{947}", iter.next().unwrap());
+        assert_eq!(1, iter.len());
+        assert_eq!("3", iter.next_back().unwrap());
+        assert_eq!(0, iter.len());
+        assert_eq!(None, iter.next());
+        assert_eq!(None, iter.next_back());
+    }
 
-        let str = iter.next_back();
-        assert_eq!("4", str.unwrap());
-        let len = iter.len();
-        assert_eq!(2, len);
-
-        let str = iter.next();
-        assert_eq!("\u{924}\u{947}", str.unwrap());
-        let len = iter.len();
-        assert_eq!(1, len);
-
-        let str = iter.next_back();
-        assert_eq!("3", str.unwrap());
-        let len = iter.len();
-        assert_eq!(0, len);
+    #[test]
+    fn test_empty_ranges() {
+        // An empty range at the start of a non-empty string used to return the
+        // first grapheme.
+        let mut iter = GraphemeIter::new(BASE, OFFSETS, 0, 0);
+        assert_eq!(None, iter.next());
+        assert_eq!("", iter.slice());
+        let mut iter = GraphemeIter::new(BASE, OFFSETS, 0, 0);
+        assert_eq!(None, iter.next_back());
+        // Inverted and out of range bounds are clamped.
+        let iter = GraphemeIter::new(BASE, OFFSETS, 5, 2);
+        assert_eq!(0, iter.len());
+        assert_eq!("", iter.slice());
+        let iter = GraphemeIter::new(BASE, OFFSETS, 5, 100);
+        assert_eq!("45", iter.slice());
+        assert_eq!(vec!["4", "5"], iter.collect::<Vec<_>>());
+        let iter = GraphemeIter::new(BASE, OFFSETS, 100, 200);
+        assert_eq!("", iter.slice());
+        assert_eq!(0, iter.len());
     }
 
     #[test]

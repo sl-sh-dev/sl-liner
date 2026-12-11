@@ -1,33 +1,31 @@
-extern crate regex;
-extern crate sl_console;
-extern crate sl_liner;
+//! Example prompt showing most of the features of sl-liner.
+//!
+//! Run with `cargo run --example dodo_prompt -- <history file>`.  Enter `vi`
+//! or `emacs` to switch keymaps and `exit` (or Ctrl-D) to quit.
 
 use std::collections::{HashMap, HashSet};
 use std::env::{args, current_dir};
 use std::io;
-use std::iter::FromIterator;
-use std::mem::replace;
 
-use regex::Regex;
 use sl_console::color;
 
 use sl_liner::cursor::CursorPosition;
 use sl_liner::vi::{AlphanumericAndVariableKeywordRule, ViKeywordRule};
 use sl_liner::{
-    keymap, last_non_ws_char_was_not_backslash, Buffer, DefaultEditorRules, DefaultWordDivideRule,
-    NewlineRule,
+    Buffer, DefaultEditorRules, DefaultWordDivideRule, NewlineRule, keymap,
+    last_non_ws_char_was_not_backslash,
 };
 use sl_liner::{Completer, Context, Event, EventKind, FilenameCompleter, Prompt};
 
-// This prints out the text back onto the screen
+// Highlight every "dodo" in the line.  Called with the text before it is
+// written to the screen.
 fn highlight_dodo(s: &str) -> String {
-    let reg_exp = Regex::new("(?P<k>dodo)").unwrap();
-    let format = format!(
-        "{}$k{}",
+    let highlighted = format!(
+        "{}dodo{}",
         color::Fg(color::LightYellow),
         color::Fg(color::Reset)
     );
-    reg_exp.replace_all(s, format.as_str()).to_string()
+    s.replace("dodo", &highlighted)
 }
 
 struct CommentCompleter {
@@ -69,16 +67,11 @@ impl Completer for CommentCompleter {
             // under the same condition, then
             // This condition is only false under the predicate that we are in a space with no
             // word to the left
-            let val: Option<FilenameCompleter>;
-            if filename {
-                let completer = FilenameCompleter::new(Some(current_dir().unwrap()));
-                val = replace(&mut self.inner, Some(completer));
+            self.inner = if filename {
+                Some(FilenameCompleter::new(current_dir().ok()))
             } else {
-                // Delete the completer
-                val = replace(&mut self.inner, None);
-            }
-            // must consume return value of replace if exists
-            if let Some(_) = val {}
+                None
+            };
         }
     }
 }
@@ -91,12 +84,12 @@ pub struct NewlineForBackslashAndOpenDelimRule<'a> {
 impl NewlineRule for NewlineForBackslashAndOpenDelimRule<'_> {
     fn evaluate_on_newline(&self, buf: &Buffer) -> bool {
         last_non_ws_char_was_not_backslash(buf)
-            && check_balanced_delimiters(buf, &self.delimiters, &self.string_delimiter)
+            && check_balanced_delimiters(buf, &self.delimiters, self.string_delimiter)
     }
 }
 
 fn map_right_to_left_delimiters<'a>(
-    delimiters: &Vec<(&'a str, &'a str)>,
+    delimiters: &[(&'a str, &'a str)],
 ) -> HashMap<&'a str, &'a str> {
     let mut delim_map = HashMap::new();
     for (left, right) in delimiters {
@@ -107,7 +100,7 @@ fn map_right_to_left_delimiters<'a>(
 
 pub fn check_balanced_delimiters(
     buf: &Buffer,
-    delimiters: &Vec<(&str, &str)>,
+    delimiters: &[(&str, &str)],
     string_delimiter: &str,
 ) -> bool {
     let delim_map = map_right_to_left_delimiters(delimiters);
@@ -121,21 +114,17 @@ pub fn check_balanced_delimiters(
     for c in buf_vec {
         match c {
             c if outside_string_delimiter && left_delimiters.contains(c) => {
-                if let Some(&count) = open_delims.get(c) {
-                    open_delims.insert(c, count + 1);
-                } else {
-                    open_delims.insert(c, 1);
-                }
+                *open_delims.entry(c).or_insert(0) += 1;
             }
             c if outside_string_delimiter && right_delimiters.contains(c) => {
                 let opposite = delim_map.get(c);
-                if let Some(opposite) = opposite {
-                    if let Some(&count) = open_delims.get(opposite) {
-                        if count == 1 {
-                            open_delims.remove(opposite);
-                        } else {
-                            open_delims.insert(opposite, count - 1);
-                        }
+                if let Some(opposite) = opposite
+                    && let Some(&count) = open_delims.get(opposite)
+                {
+                    if count == 1 {
+                        open_delims.remove(opposite);
+                    } else {
+                        open_delims.insert(opposite, count - 1);
                     }
                 }
             }
@@ -148,30 +137,17 @@ pub fn check_balanced_delimiters(
     outside_string_delimiter && open_delims.is_empty()
 }
 
-pub struct ViKeywordWithKebabCase {}
-
-impl ViKeywordWithKebabCase {
-    pub fn new() -> Self {
-        ViKeywordWithKebabCase {}
-    }
-}
+/// Example of a custom ViKeywordRule, `-` is part of words (kebab-case).  The
+/// example uses the built in AlphanumericAndVariableKeywordRule which does the
+/// same thing.
+#[allow(dead_code)]
+pub struct ViKeywordWithKebabCase;
 
 impl ViKeywordRule for ViKeywordWithKebabCase {
     fn is_vi_keyword(&self, str: &str) -> bool {
-        let mut ret = false;
-        if str == "_" || str == "-" {
-            ret = true
-        } else if !str.trim().is_empty() {
-            for c in str.chars() {
-                if c.is_alphanumeric() {
-                    ret = true;
-                } else {
-                    ret = false;
-                    break;
-                }
-            }
-        }
-        ret
+        str == "_"
+            || str == "-"
+            || (!str.trim().is_empty() && str.chars().all(|c| c.is_alphanumeric()))
     }
 }
 
@@ -205,8 +181,8 @@ fn main() {
         .unwrap();
 
     loop {
-        // Reads the line, the first arg is the prompt, the second arg is a function called on every bit of text leaving sl_liner, and the third is called on every key press
-        // Basically highlight_dodo(read_line()), where on every keypress, the lambda is called
+        // Reads a line, the first arg is the prompt and the second a function to
+        // colorize the text before it is written to the screen.
         let res = con.read_line(Prompt::from("[prompt]\n% "), Some(Box::new(highlight_dodo)));
 
         // We are out of the lambda, and res is the result from read_line which is an Into<String>
@@ -224,6 +200,8 @@ fn main() {
                         vi.set_keyword_rule(Box::new(AlphanumericAndVariableKeywordRule::new(
                             vi_keywords,
                         )));
+                        // Typing "jk" quickly in insert mode works like Esc.
+                        vi.set_esc_sequence('j', 'k', 200);
                         con.set_keymap(Box::new(vi));
                         println!("vi mode");
                     }

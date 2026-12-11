@@ -8,50 +8,45 @@ on:
 
 env:
   CARGO_TERM_COLOR: always
+  RUSTFLAGS: -D warnings
+  RUSTDOCFLAGS: -D warnings
 
 jobs:
-  build-linux:
-
+  lint:
     runs-on: ubuntu-latest
-
     steps:
-    - uses: actions/checkout@v2
+    - uses: actions/checkout@v5
+    - uses: dtolnay/rust-toolchain@stable
+      with:
+        components: rustfmt, clippy
     - name: Format
-      run: cargo fmt --verbose -- --check
+      run: cargo fmt --check
     - name: Clippy
-      run: cargo clippy --verbose -- -D warnings
-    - name: Build
-      run: |
-          cargo version
-          rustc --version
-          cargo build --verbose
-    - name: Run tests
-      run: cargo test --verbose
+      run: cargo clippy --all-targets
+    - name: Docs
+      run: cargo doc --no-deps
 
-  build-macos:
-
-    runs-on: macos-latest
-
+  msrv:
+    runs-on: ubuntu-latest
     steps:
-    - uses: actions/checkout@v2
-    - name: Build
-      run: |
-          cargo version
-          rustc --version
-          cargo build --verbose
-    - name: Run tests
-      run: cargo test --verbose
+    - uses: actions/checkout@v5
+    # Keep in sync with rust-version in Cargo.toml.
+    - uses: dtolnay/rust-toolchain@1.97
+    - name: Check
+      run: cargo check --all-targets
 
-  build-windows:
-
-    runs-on: windows-latest
-
+  test:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
     steps:
-    - uses: actions/checkout@v2
-    - name: Build
-      run: |
-          cargo version
-          rustc --version
-          cargo build --verbose
+    - uses: actions/checkout@v5
+    - uses: dtolnay/rust-toolchain@stable
+      with:
+        components: clippy
+    - name: Clippy
+      run: cargo clippy --all-targets
+    # The tests do not need a terminal.
     - name: Run tests
       run: cargo test --verbose
