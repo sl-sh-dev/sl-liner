@@ -269,8 +269,10 @@ impl History {
             }
             let buffer = if let Some(num) = line.strip_prefix(MULTILINE_HEADER) {
                 // The entry is the next num lines (verbatim).
+                // (The count comes from the file: no capacity from it, a
+                // corrupt or foreign line could ask for any size.)
                 let num: usize = num.trim().parse().unwrap_or(0);
-                let mut entry_lines = Vec::with_capacity(num);
+                let mut entry_lines = Vec::new();
                 for _ in 0..num {
                     match next_line() {
                         Some(l) => entry_lines.push(l),

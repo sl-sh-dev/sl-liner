@@ -90,6 +90,15 @@ a crate that names them needs the same sl-console (0.11).
   commit to a new path) was created with the default mode (usually 0644,
   readable by everyone).  It is now 0600 on Unix; an existing file keeps its
   mode.
+- A `#<ml>N` line with a huge N (a corrupt or foreign history file) panicked
+  with "capacity overflow" when the history was loaded, so every start of the
+  program failed until the file was fixed.  N is no longer used as a
+  capacity.
+- Vi: a huge count (`99999999999p`, `99999999999ix<Esc>`) built an enormous
+  buffer or ran for hours, the count saturated at about four billion.  Counts
+  are now at most 10,000.  A counted insert (`100ix<Esc>`, `.`) was redrawn
+  after every repeated key, so it took time in proportion to the count
+  squared (10,000 `ox` took 19 s); it is drawn once at the end.
 - Vi: an esc sequence (e.g. `jk`, `Vi::set_esc_sequence`) in pasted text left
   insert mode (#16).  `Context` now turns on bracketed paste while reading a
   line, so the terminal marks pasted text.  Until the terminal has shown it
@@ -268,6 +277,8 @@ as several entries, as before).  Existing history files are read as before.
 - `Editor::finish_line()`, `Editor::set_input_pending()`,
   `Editor::is_input_pending()`, `Editor::delete_until_keep_register()` and
   `Buffer::remove_keep_register()` were added.
+- `Editor::hold_display()`: a keymap repeating a command holds the display
+  and it is drawn once when released.
 - `Context::set_bracketed_paste()` (on by default) and
   `Editor::insert_pasted()`.
 - `KeyMap::before_newline()` and `KeyMap::after_newline()` (default do

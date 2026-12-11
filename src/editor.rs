@@ -75,6 +75,8 @@ pub struct Editor<'a> {
     // More input was already waiting when the current key was read (pasted
     // text or fast typing), see set_input_pending().
     input_pending: bool,
+    // While a keymap repeats a command (a count, vi's .), see hold_display().
+    display_held: bool,
 }
 
 macro_rules! cur_buf_mut {
@@ -148,6 +150,7 @@ impl<'a> Editor<'a> {
             history_fresh: false,
             vertical_col: None,
             input_pending: false,
+            display_held: false,
         };
 
         if !ed.new_buf.is_empty() {
@@ -212,6 +215,16 @@ impl<'a> Editor<'a> {
     /// True if more input was waiting when the current key was read.
     pub fn is_input_pending(&self) -> bool {
         self.input_pending
+    }
+
+    /// Don't redraw while hold (a keymap repeating a command many times, so
+    /// that it isn't drawn after each key); releasing it draws once.
+    pub fn hold_display(&mut self, hold: bool) -> io::Result<()> {
+        let was_held = std::mem::replace(&mut self.display_held, hold);
+        if was_held && !hold {
+            self.display_term()?;
+        }
+        Ok(())
     }
 
     /// Display the final state of the line (no autosuggestion or completions,
@@ -1138,6 +1151,9 @@ impl<'a> Editor<'a> {
 
     /// Deletes the displayed prompt and buffer, replacing them with the current prompt and buffer
     pub fn display_term(&mut self) -> io::Result<()> {
+        if self.display_held {
+            return Ok(());
+        }
         if self.is_search() && self.buffer_changed {
             // Refresh incremental search.
             let forward = self.forward_search;

@@ -180,6 +180,11 @@ impl ModeStack {
     }
 }
 
+/// The largest count: more is taken as this.  A count runs a command that many
+/// times (`99999999999p`), so a huge one would build an enormous buffer or
+/// take for ever; a line being edited never needs more.
+const MAX_COUNT: u32 = 10_000;
+
 fn is_movement_key_to_right(key: Key) -> bool {
     matches!(
         key.code,
@@ -967,7 +972,7 @@ impl Vi {
                 if self.count > 0 {
                     self.last_count = self.count;
                     let was_replaying = mem::replace(&mut self.replaying, true);
-                    let mut res = Ok(());
+                    let mut res = ed.hold_display(true);
                     self.aborted = false;
                     'repeat: for _ in 1..self.count {
                         let keys = mem::take(&mut self.last_command);
@@ -983,7 +988,9 @@ impl Vi {
                         }
                     }
                     self.replaying = was_replaying;
+                    let shown = ed.hold_display(false);
                     res?;
+                    shown?;
                     self.count = 0;
                 }
                 // cursor moves to the left when switching from insert to normal
@@ -1335,7 +1342,8 @@ impl Vi {
                     KeyCode::Char(i @ '0'..='9') => {
                         if let Some(i) = i.to_digit(10) {
                             // count = count * 10 + i
-                            self.count = self.count.saturating_mul(10).saturating_add(i);
+                            self.count =
+                                (self.count.saturating_mul(10).saturating_add(i)).min(MAX_COUNT);
                         }
                         Ok(())
                     }
@@ -1499,7 +1507,9 @@ impl Vi {
             (0, _) => self.secondary_count,
             _ => {
                 // secondary_count * count
-                self.secondary_count.saturating_mul(self.count)
+                self.secondary_count
+                    .saturating_mul(self.count)
+                    .min(MAX_COUNT)
             }
         };
     }
@@ -9151,5 +9161,58 @@ mod tests {
         simulate_keys(&mut map, &mut ed, [ctrl_r].iter());
         assert!(ed.handle_newline().unwrap());
         assert_eq!(String::from(ed), "ab one");
+    }
+
+    #[test]
+    fn huge_count_is_capped() {
+        let mut out = Vec::new();
+        let mut history = History::new();
+        let mut buf = String::with_capacity(512);
+        let rules = DefaultEditorRules::default();
+        let mut ed = Editor::new(
+            &mut out,
+            Prompt::from("prompt"),
+            None,
+            &mut history,
+            &mut buf,
+            &rules,
+        )
+        .unwrap();
+        let mut map = Vi::new();
+        map.init(&mut ed);
+        ed.insert_str_after_cursor("ab").unwrap();
+        let nines = || std::iter::repeat_n(KeyCode::Char('9'), 20);
+
+        // a 20 digit count (more than u32) before p
+        let mut keys = vec![
+            KeyCode::Esc,
+            KeyCode::Char('0'),
+            KeyCode::Char('y'),
+            KeyCode::Char('l'),
+        ];
+        keys.extend(nines());
+        keys.push(KeyCode::Char('p'));
+        simulate_key_codes(&mut map, &mut ed, keys.iter());
+        assert_eq!(ed.current_buffer().num_graphemes(), 2 + MAX_COUNT as usize);
+        simulate_key_codes(&mut map, &mut ed, [KeyCode::Char('u')].iter());
+        assert_eq!(ed.current_buffer().to_string(), "ab");
+
+        // a count typed after an operator (2d<count>)
+        let mut keys = vec![KeyCode::Char('2'), KeyCode::Char('d')];
+        keys.extend(nines());
+        simulate_key_codes(&mut map, &mut ed, keys.iter());
+        assert_eq!(map.count, MAX_COUNT);
+        simulate_key_codes(&mut map, &mut ed, [KeyCode::Esc].iter());
+
+        // a counted insert, repeated with the display held: drawn once at
+        // the end
+        let keys = [
+            KeyCode::Char('3'),
+            KeyCode::Char('i'),
+            KeyCode::Char('x'),
+            KeyCode::Esc,
+        ];
+        simulate_key_codes(&mut map, &mut ed, keys.iter());
+        assert_eq!(ed.current_buffer().to_string(), "axxxb");
     }
 }

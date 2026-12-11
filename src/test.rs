@@ -371,6 +371,19 @@ fn test_history_file_old_format_and_bad_input() {
 }
 
 #[test]
+fn test_history_huge_multiline_count() {
+    // A corrupt (or foreign) count used to be a capacity: "capacity
+    // overflow" on every start.
+    let tmp = TempFile::new("huge_ml");
+    fs::write(&tmp.0, "first\n#<ml>18446744073709551615\na\nb\n").unwrap();
+    let mut h = History::new();
+    h.set_file_name_and_load_history(&tmp.0).unwrap();
+    assert_eq!(h.len(), 2);
+    assert_eq!(&h[0], "first");
+    assert_eq!(&h[1], "a\nb");
+}
+
+#[test]
 fn test_history_throwaway() {
     let tmp = TempFile::new("throwaway");
     let mut h = History::new();
