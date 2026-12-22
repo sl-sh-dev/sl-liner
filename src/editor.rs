@@ -26,6 +26,19 @@ pub(crate) enum Enter {
     Other,
 }
 
+/// Where the editor is on the screen, see [`Editor::screen_layout`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ScreenLayout {
+    /// The row of the terminal cursor, 0 is the first row the editor shows.
+    pub cursor_row: usize,
+    /// The column of the terminal cursor, 0 is the first.
+    pub cursor_col: usize,
+    /// The number of rows the editor shows (a completion list, the last line
+    /// of the prompt and the buffer), 0 if it shows nothing.
+    pub rows: usize,
+}
+
 /// The core line editor. Displays and provides editing for history and the new buffer.
 pub struct Editor<'a> {
     prompt: Prompt,
@@ -77,6 +90,8 @@ pub struct Editor<'a> {
     input_pending: bool,
     // While a keymap repeats a command (a count, vi's .), see hold_display().
     display_held: bool,
+    // Rows of the screen left to the program, see set_reserved_rows().
+    reserved_rows: usize,
 }
 
 macro_rules! cur_buf_mut {
@@ -151,6 +166,7 @@ impl<'a> Editor<'a> {
             vertical_col: None,
             input_pending: false,
             display_held: false,
+            reserved_rows: 0,
         };
 
         if !ed.new_buf.is_empty() {
@@ -227,6 +243,47 @@ impl<'a> Editor<'a> {
         Ok(())
     }
 
+    /// Keep rows of the screen for the program using the editor (0 by default),
+    /// a status line below it for instance.  The editor shows at most the rest
+    /// (but at least one row) and scrolls a taller buffer in it.  Used from
+    /// the next time the editor is drawn.
+    ///
+    /// The editor clears the screen from its first row down each time it is
+    /// drawn, so anything below it has to be drawn again after that.  When the
+    /// line is done all of it is written, also if it needs the reserved rows
+    /// (see [`Editor::finish_line`]).
+    ///
+    /// For programs with their own input loop, [`Context`](crate::Context)
+    /// does not reserve rows.
+    pub fn set_reserved_rows(&mut self, rows: usize) {
+        self.reserved_rows = rows;
+    }
+
+    /// Where the editor is on the screen since it was last drawn, to draw
+    /// below it and put the cursor back.  Lines of a multi-line prompt before
+    /// the last one are not counted.
+    ///
+    /// Only valid until the terminal is resized (it may wrap the rows again)
+    /// and all 0 when the line is done or erased.
+    pub fn screen_layout(&self) -> ScreenLayout {
+        self.term.layout()
+    }
+
+    /// Erase the editor (and everything below it) from the screen and leave
+    /// the terminal cursor at the start of its first row.  The buffer, cursor
+    /// and history are not changed.
+    ///
+    /// The program can write whole lines there, they end up above the editor
+    /// when [`Editor::display_term`] draws it again at the terminal cursor
+    /// (which must be at the start of a row).
+    ///
+    /// The lines of a multi-line prompt before the last one are only written
+    /// when the line starts, they are not erased.  Does nothing if the editor
+    /// is not on the screen (it was erased or the line is done).
+    pub fn erase_display(&mut self) -> io::Result<()> {
+        self.term.erase()
+    }
+
     /// Display the final state of the line (no autosuggestion or completions,
     /// cursor at the end) and move to the next line.  Used when the line is
     /// done (entered or aborted).  A history search in progress (aborted) is
@@ -268,6 +325,7 @@ impl<'a> Editor<'a> {
             res?;
         }
         self.term.write_newline()?;
+        self.term.release_display();
         self.term.flush()
     }
 
@@ -1121,6 +1179,7 @@ impl<'a> Editor<'a> {
         // Keep the completion list (and the line) on the screen, the display
         // can not move the cursor above the top of the screen.
         let (_, term_rows) = util::terminal_size()?;
+        let term_rows = term_rows.saturating_sub(self.reserved_rows);
         let mut max_completion_rows = term_rows.saturating_sub(metrics.num_rows()).max(1);
         if clip && metrics.num_rows() + max_completion_rows > term_rows {
             // The line is clipped, it needs two rows (one spare, see

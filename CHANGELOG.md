@@ -279,6 +279,10 @@ as several entries, as before).  Existing history files are read as before.
   `Buffer::remove_keep_register()` were added.
 - `Editor::hold_display()`: a keymap repeating a command holds the display
   and it is drawn once when released.
+- For programs with their own input loop that draw around the editor (a status
+  line below it, output above it while typing): `Editor::set_reserved_rows()`,
+  `Editor::screen_layout()` (a `ScreenLayout`) and `Editor::erase_display()`.
+  Nothing changes for programs that do not use them, `Context` does not.
 - `Context::set_bracketed_paste()` (on by default) and
   `Editor::insert_pasted()`.
 - `KeyMap::before_newline()` and `KeyMap::after_newline()` (default do

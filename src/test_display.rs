@@ -379,7 +379,7 @@ fn random_display() {
     assert_eq!(n, 0);
 }
 
-fn oracle(prompt: &str, text: &str, w: usize) -> Vec<String> {
+pub(crate) fn oracle(prompt: &str, text: &str, w: usize) -> Vec<String> {
     let p = crate::util::remove_codes(prompt).replace('\t', "    ");
     let pw = crate::util::text_width(&p);
     let mut rows: Vec<Vec<String>> = vec![vec![]];
@@ -461,7 +461,7 @@ fn clip_esc_paren_b_layout() {
     assert!(bad.is_empty(), "{}", bad[..3.min(bad.len())].join("\n"));
 }
 
-struct Shared(std::rc::Rc<std::cell::RefCell<Vec<u8>>>);
+pub(crate) struct Shared(pub std::rc::Rc<std::cell::RefCell<Vec<u8>>>);
 impl std::io::Write for Shared {
     fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
         self.0.borrow_mut().extend_from_slice(b);

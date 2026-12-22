@@ -41,6 +41,8 @@ mod test;
 #[cfg(test)]
 mod test_display;
 #[cfg(test)]
+mod test_embed;
+#[cfg(test)]
 mod test_multiline;
 #[cfg(test)]
 mod test_vim;

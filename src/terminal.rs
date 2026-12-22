@@ -1,6 +1,6 @@
 use crate::context::ColorClosure;
 use crate::prompt::Prompt;
-use crate::{Buffer, Cursor, util};
+use crate::{Buffer, Cursor, ScreenLayout, util};
 use sl_console::{clear, color, cursor};
 use std::fmt::Write;
 use std::io;
@@ -221,6 +221,9 @@ pub struct Terminal<'a> {
     buf: &'a mut String,
     // Where the prompt starts in buf.
     text_start: usize,
+    // What the last display left on the screen (only reported, the display does
+    // not use it).
+    layout: ScreenLayout,
     // Rows of the screen for the prompt and text, if they need more only the
     // rows around the cursor are shown (None to show everything).
     max_rows: Option<usize>,
@@ -418,6 +421,7 @@ impl<'a> Terminal<'a> {
         Terminal {
             out,
             term_cursor_line: 1,
+            layout: ScreenLayout::default(),
             color_lines: None,
             closure,
             buf,
@@ -650,6 +654,30 @@ impl<'a> Terminal<'a> {
         Ok(rows_written)
     }
 
+    /// What is on the screen now.
+    pub(crate) fn layout(&self) -> ScreenLayout {
+        self.layout
+    }
+
+    /// The line is done, what was shown is not the editor's anymore.
+    pub(crate) fn release_display(&mut self) {
+        self.layout = ScreenLayout::default();
+    }
+
+    /// Erase what is shown (if anything) and leave the terminal cursor at the
+    /// start of its first row, the next display starts there.
+    pub(crate) fn erase(&mut self) -> io::Result<()> {
+        if self.layout.rows == 0 {
+            return Ok(());
+        }
+        self.clear_after_cursor()?;
+        self.out.write_all(self.buf.as_bytes())?;
+        self.buf.clear();
+        self.term_cursor_line = 1;
+        self.layout = ScreenLayout::default();
+        self.out.flush()
+    }
+
     pub fn clear_after_cursor(&mut self) -> io::Result<()> {
         // Turn off mouse reporting and application cursor key mode.
         self.buf.push_str("\x1B[?1000l\x1B[?1l");
@@ -786,6 +814,7 @@ impl<'a> Terminal<'a> {
                 });
                 self.buf.push_str(&clip.out);
                 self.term_cursor_line = completion_lines + metrics.cursor.row - top + 1;
+                self.layout.rows = completion_lines + rows;
             }
             _ => {
                 // At the end of the last column, move to the next row (see
@@ -807,8 +836,11 @@ impl<'a> Terminal<'a> {
                 }
 
                 self.term_cursor_line = completion_lines + metrics.cursor.row + 1;
+                self.layout.rows = completion_lines + total_rows;
             }
         }
+        self.layout.cursor_row = self.term_cursor_line - 1;
+        self.layout.cursor_col = metrics.cursor.col;
 
         write!(
             self.buf,
