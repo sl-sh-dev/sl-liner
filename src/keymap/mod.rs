@@ -1,13 +1,52 @@
 //! Interface for Vi and Emacs KeyMaps
+use crate::editor::Enter;
 use crate::{Completer, Editor, Event, EventKind};
 use sl_console::event::{Key, KeyCode, KeyMod};
 use std::io::{self, ErrorKind};
 
+/// A set of key bindings.
+///
+/// [`KeyMap::handle_key`] handles the bindings shared by all keymaps (Enter,
+/// Tab completion, Ctrl-C, Ctrl-D, history search with Ctrl-R/Ctrl-S,
+/// accepting autosuggestions) and passes other keys to
+/// [`KeyMap::handle_key_core`].
 pub trait KeyMap {
-    //: Default {
+    /// Handle a key that is not one of the shared bindings.
     fn handle_key_core<'a>(&mut self, key: Key, editor: &mut Editor<'a>) -> io::Result<()>;
 
+    /// Called before editing a new line.
     fn init<'a>(&mut self, _editor: &mut Editor<'a>) {}
+
+    /// Return true to have key go to [`KeyMap::handle_key_core`] instead of
+    /// the shared bindings (except for Ctrl-C and Ctrl-D, which always work).
+    /// For instance Vi uses Ctrl-R for redo in normal mode.
+    fn overrides_key(&self, _key: Key, _editor: &Editor<'_>) -> bool {
+        false
+    }
+
+    /// Called when Enter (or Alt-Enter) is pressed, before the line is
+    /// evaluated or a newline inserted.  For instance Vi starts a new insert
+    /// (undo and repeat) after a cursor movement.
+    fn before_newline<'a>(&mut self, _editor: &mut Editor<'a>) {}
+
+    /// Called after Enter inserted a newline (the line continues).  For
+    /// instance Vi records it as part of an insert to repeat.
+    fn after_newline<'a>(&mut self, _editor: &mut Editor<'a>) {}
+
+    /// Insert pasted text (bracketed paste), it is text and not keys (a
+    /// pasted newline does not end the line).  The default closes the
+    /// completion list and inserts the text, Vi also records it as part of an
+    /// insert to repeat.
+    fn handle_paste<'a>(
+        &mut self,
+        text: &str,
+        editor: &mut Editor<'a>,
+        _handler: &mut dyn Completer,
+    ) -> io::Result<()> {
+        editor.skip_completions_hint();
+        editor.insert_pasted(text)?;
+        editor.flush()
+    }
 
     fn handle_key<'a>(
         &mut self,
@@ -27,18 +66,36 @@ pub trait KeyMap {
         }
 
         match (key.code, key.mods) {
+            // Errors finishing the display are ignored so the caller sees the
+            // interrupt/EOF.
             (KeyCode::Char('c'), Some(KeyMod::Ctrl)) => {
-                editor.handle_newline()?;
+                let _ = editor.finish_line();
                 return Err(io::Error::new(ErrorKind::Interrupted, "ctrl-c"));
             }
             // if the current buffer is empty, treat ctrl-d as eof
             (KeyCode::Char('d'), Some(KeyMod::Ctrl)) if is_empty => {
-                editor.handle_newline()?;
+                let _ = editor.finish_line();
                 return Err(io::Error::new(ErrorKind::UnexpectedEof, "ctrl-d"));
             }
+            _ if self.overrides_key(key, editor) => {
+                self.handle_key_core(key, editor)?;
+                editor.skip_completions_hint();
+            }
             (KeyCode::Char('\t'), None) => editor.complete(handler)?,
+            // Alt-Enter inserts a newline (at the cursor) without ending the
+            // line.
+            (KeyCode::Char('\n'), Some(KeyMod::Alt)) => {
+                self.before_newline(editor);
+                editor.insert_newline()?;
+                self.after_newline(editor);
+            }
             (KeyCode::Char('\n'), None) => {
-                done = editor.handle_newline()?;
+                self.before_newline(editor);
+                match editor.enter()? {
+                    Enter::Done => done = true,
+                    Enter::NewlineInserted => self.after_newline(editor),
+                    Enter::Other => {}
+                }
             }
             (KeyCode::Char('f'), Some(KeyMod::Ctrl))
                 if editor.is_currently_showing_autosuggestion() =>
@@ -124,7 +181,7 @@ mod tests {
             &mut ed,
             &mut EmptyCompleter,
         );
-        assert_eq!(res.is_err(), true);
+        assert!(res.is_err());
         assert_eq!(res.err().unwrap().kind(), ErrorKind::UnexpectedEof);
     }
 
@@ -152,7 +209,7 @@ mod tests {
             &mut ed,
             &mut EmptyCompleter,
         );
-        assert_eq!(res.is_ok(), true);
+        assert!(res.is_ok());
     }
 
     #[test]
@@ -178,7 +235,44 @@ mod tests {
             &mut ed,
             &mut EmptyCompleter,
         );
-        assert_eq!(res.is_err(), true);
+        assert!(res.is_err());
         assert_eq!(res.err().unwrap().kind(), ErrorKind::Interrupted);
+    }
+
+    struct TwoCompleter;
+
+    impl Completer for TwoCompleter {
+        fn completions(&mut self, _start: &str) -> Vec<String> {
+            vec!["foo".into(), "bar".into()]
+        }
+    }
+
+    #[test]
+    /// The default handle_paste (a keymap that does not override it) inserts
+    /// the text cleaned up and closes the completion list.
+    fn default_handle_paste() {
+        let mut out = Vec::new();
+        let mut history = History::new();
+        let rules = DefaultEditorRules::default();
+        let mut buf = String::with_capacity(512);
+        let mut ed = Editor::new(
+            &mut out,
+            Prompt::from("prompt"),
+            None,
+            &mut history,
+            &mut buf,
+            &rules,
+        )
+        .unwrap();
+        let mut map = TestKeyMap;
+        map.handle_key(Key::new(KeyCode::Char('\t')), &mut ed, &mut TwoCompleter)
+            .unwrap();
+        map.handle_paste("a\r\nb\x1B\n", &mut ed, &mut EmptyCompleter)
+            .unwrap();
+        assert_eq!(ed.current_buffer().to_string(), "a\nb");
+        // Tab completes the pasted word (no list to cycle through).
+        map.handle_key(Key::new(KeyCode::Char('\t')), &mut ed, &mut EmptyCompleter)
+            .unwrap();
+        assert_eq!(ed.current_buffer().to_string(), "a\nb");
     }
 }

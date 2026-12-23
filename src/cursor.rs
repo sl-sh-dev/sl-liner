@@ -116,8 +116,10 @@ impl<'a> Cursor<'a> {
     }
 
     pub fn delete_until_cursor(&mut self, buf: &mut Buffer, start: usize) {
-        let moved = buf.remove(start, self.curr_grapheme);
-        self.curr_grapheme -= moved;
+        if start < self.curr_grapheme {
+            buf.remove(start, self.curr_grapheme);
+            self.curr_grapheme = start;
+        }
     }
 
     pub fn insert_char_after_cursor(&mut self, buf: &mut Buffer, c: char) {
@@ -126,8 +128,7 @@ impl<'a> Cursor<'a> {
     }
 
     pub fn insert_str_after_cursor(&mut self, buf: &mut Buffer, s: &str) {
-        let cs = &s.chars().collect::<Vec<char>>()[..];
-        let len = buf.insert(self.curr_grapheme, cs.iter());
+        let len = buf.insert_str(self.curr_grapheme, s);
         self.curr_grapheme += len;
     }
 
@@ -177,6 +178,16 @@ impl<'a> Cursor<'a> {
         self.curr_grapheme = cmp::min(self.curr_grapheme, position);
     }
 
+    /// Delete from the cursor to position, recorded for undo but the register
+    /// is left alone.
+    pub fn delete_until_keep_register(&mut self, buf: &mut Buffer, position: usize) {
+        buf.remove_keep_register(
+            cmp::min(self.curr_grapheme, position),
+            cmp::max(self.curr_grapheme, position),
+        );
+        self.curr_grapheme = cmp::min(self.curr_grapheme, position);
+    }
+
     pub fn delete_until(&mut self, buf: &mut Buffer, position: usize) {
         buf.remove(
             cmp::min(self.curr_grapheme, position),
@@ -201,20 +212,12 @@ impl<'a> Cursor<'a> {
     }
 
     pub fn move_cursor_left(&mut self, count: usize) {
-        let mut inc = count;
-        if count > self.curr_grapheme {
-            inc = self.curr_grapheme;
-        }
-        self.curr_grapheme -= inc;
+        self.curr_grapheme = self.curr_grapheme.saturating_sub(count);
     }
 
     pub fn move_cursor_right(&mut self, buf: &Buffer, count: usize) {
-        let mut inc = count;
-        if count > buf.num_graphemes() - self.curr_grapheme {
-            inc = buf.num_graphemes() - self.curr_grapheme;
-        }
-
-        self.curr_grapheme += inc;
+        let remaining = buf.num_graphemes().saturating_sub(self.curr_grapheme);
+        self.curr_grapheme += count.min(remaining);
     }
 
     pub fn move_cursor_to_end_of_line(&mut self, buf: &Buffer) {
@@ -240,7 +243,7 @@ impl<'a> Cursor<'a> {
     pub fn is_at_end_of_line(&self, buf: &Buffer) -> bool {
         let num_chars = buf.num_graphemes();
         if self.no_eol {
-            self.curr_grapheme == num_chars - 1
+            self.curr_grapheme + 1 >= num_chars
         } else {
             self.curr_grapheme == num_chars
         }
@@ -253,8 +256,15 @@ impl<'a> Cursor<'a> {
             self.curr_grapheme = buf_num_chars;
         }
 
-        // Can't move past the last character in vi normal mode
-        if self.no_eol && self.curr_grapheme != 0 && self.curr_grapheme == buf_num_chars {
+        // Can't move past the last character of a line in vi normal mode (an
+        // empty line has no character to move to).
+        let is_newline = |g: Option<&str>| matches!(g, Some("\n" | "\r\n"));
+        if self.no_eol
+            && self.curr_grapheme != 0
+            && (self.curr_grapheme == buf_num_chars
+                || is_newline(buf.grapheme_after(self.curr_grapheme)))
+            && !is_newline(buf.grapheme_before(self.curr_grapheme))
+        {
             self.curr_grapheme -= 1;
         }
     }
@@ -331,7 +341,7 @@ mod tests {
         );
         let mut buf = Buffer::from(format!("{}{}", female_technologist, female_technologist));
 
-        let cs = useful_tools.chars().into_iter().collect::<Vec<char>>();
+        let cs = useful_tools.chars().collect::<Vec<char>>();
         cur.move_cursor_right(&buf, 1);
         cur.insert_chars_after_cursor(&mut buf, &cs[..]);
         assert_eq!(expected, String::from(buf));
@@ -361,7 +371,7 @@ mod tests {
         let expected = format!("{}{}", useful_tools, female_technologist);
         let mut buf = Buffer::from(female_technologist);
 
-        let cs = useful_tools.chars().into_iter().collect::<Vec<char>>();
+        let cs = useful_tools.chars().collect::<Vec<char>>();
         cur.insert_chars_after_cursor(&mut buf, &cs[..]);
         assert_eq!(expected, String::from(buf));
     }
@@ -377,7 +387,7 @@ mod tests {
         let expected = format!("{}{}", female_technologist, useful_tools);
         let mut buf = Buffer::from(female_technologist);
 
-        let cs = useful_tools.chars().into_iter().collect::<Vec<char>>();
+        let cs = useful_tools.chars().collect::<Vec<char>>();
         cur.move_cursor_to_end_of_line(&buf);
         cur.insert_chars_after_cursor(&mut buf, &cs[..]);
         assert_eq!(expected, String::from(buf));
