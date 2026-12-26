@@ -236,12 +236,22 @@ impl FilenameCompleter {
             if entry.path().is_dir() {
                 completion.push(sep);
             }
-            matches.push(Candidate::new(match quote {
-                Some(q) => format!("{}{}", q, completion),
-                // No backslash escapes on Windows, quote instead.
-                None if windows && completion.contains(' ') => format!("\"{}", completion),
-                None => completion.replace(' ', r"\ "),
-            }));
+            // The actual entry type (a symlink is a Symlink even when it points
+            // at a directory).
+            let kind = match entry.file_type() {
+                Ok(ft) if ft.is_symlink() => Kind::Symlink,
+                Ok(ft) if ft.is_dir() => Kind::Dir,
+                _ => Kind::File,
+            };
+            matches.push(Candidate {
+                kind: Some(kind),
+                ..Candidate::new(match quote {
+                    Some(q) => format!("{}{}", q, completion),
+                    // No backslash escapes on Windows, quote instead.
+                    None if windows && completion.contains(' ') => format!("\"{}", completion),
+                    None => completion.replace(' ', r"\ "),
+                })
+            });
         }
 
         matches
@@ -434,6 +444,21 @@ mod tests {
         let cs = b.completions("ap");
         assert_eq!(cs.len(), 2);
         assert!(cs.iter().all(|c| c.desc.is_none() && c.kind.is_none()));
+    }
+
+    #[test]
+    fn test_filename_completer_kind() {
+        let dir = TestDir::new("complete_kind");
+        let mut c = case_sensitive(Some(dir.0.clone()));
+        // A directory gets a trailing separator and Kind::Dir.
+        let cs = c.completions("sub");
+        assert_eq!(cs.len(), 1);
+        assert_eq!(cs[0].text, "subdir/");
+        assert_eq!(cs[0].kind, Some(Kind::Dir));
+        // Files are Kind::File.
+        let cs = c.completions("foo");
+        assert!(!cs.is_empty());
+        assert!(cs.iter().all(|x| x.kind == Some(Kind::File)), "{:?}", cs);
     }
 
     #[test]
