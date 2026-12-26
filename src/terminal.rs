@@ -1,7 +1,7 @@
 use crate::context::ColorClosure;
 use crate::prompt::Prompt;
 use crate::{Buffer, Candidate, Cursor, ScreenLayout, util};
-use sl_console::{clear, color, cursor};
+use sl_console::{clear, color, cursor, style};
 use std::fmt::Write;
 use std::io;
 use unicode_segmentation::UnicodeSegmentation;
@@ -412,6 +412,18 @@ fn truncate_to_width(s: &str, max_width: usize) -> String {
     res
 }
 
+/// Turn on the highlight for a completion: reverse video (SGR 7), which
+/// inverts the terminal's own colors, so it respects the user's theme rather
+/// than forcing a foreground/background pair.
+fn highlight_open(output_buf: &mut String) -> io::Result<()> {
+    write!(output_buf, "{}", style::Invert).map_err(fmt_io_err)
+}
+
+/// Turn the completion highlight off (SGR 27).
+fn highlight_close(output_buf: &mut String) -> io::Result<()> {
+    write!(output_buf, "{}", style::NoInvert).map_err(fmt_io_err)
+}
+
 impl<'a> Terminal<'a> {
     pub fn new(
         closure: Option<ColorClosure>,
@@ -632,23 +644,11 @@ impl<'a> Terminal<'a> {
                 let text = truncate_to_width(com, max_width);
                 let highlight = Some(index) == highlighted;
                 if highlight {
-                    write!(
-                        output_buf,
-                        "{}{}",
-                        color::Black.fg_str(),
-                        color::White.bg_str()
-                    )
-                    .map_err(fmt_io_err)?;
+                    highlight_open(output_buf)?;
                 }
                 output_buf.push_str(&text);
                 if highlight {
-                    write!(
-                        output_buf,
-                        "{}{}",
-                        color::Reset.bg_str(),
-                        color::Reset.fg_str()
-                    )
-                    .map_err(fmt_io_err)?;
+                    highlight_close(output_buf)?;
                 }
                 if !last_col {
                     output_buf.push_str(&" ".repeat(col_width - text.width()));
@@ -727,13 +727,7 @@ impl<'a> Terminal<'a> {
             }
             let highlight = Some(index) == highlighted;
             if highlight {
-                write!(
-                    output_buf,
-                    "{}{}",
-                    color::Black.fg_str(),
-                    color::White.bg_str()
-                )
-                .map_err(fmt_io_err)?;
+                highlight_open(output_buf)?;
             }
             // The text (with its icon), truncated to the room it has.
             let text_room = if show_desc { max_text_width } else { avail };
@@ -750,13 +744,7 @@ impl<'a> Terminal<'a> {
                 output_buf.push_str(&truncate_to_width(desc, desc_avail));
             }
             if highlight {
-                write!(
-                    output_buf,
-                    "{}{}",
-                    color::Reset.bg_str(),
-                    color::Reset.fg_str()
-                )
-                .map_err(fmt_io_err)?;
+                highlight_close(output_buf)?;
             }
             rows_written += 1;
         }
