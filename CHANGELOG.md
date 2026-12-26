@@ -44,8 +44,10 @@ minor bump).
   white.
 - With the `InlineList` menu open, typing narrows the list to the word before
   the cursor and backspace widens it again (the menu used to close on the next
-  key).  Only printable characters and Backspace filter; the other keys still
-  close the menu.
+  key).  Backspacing back over everything returns the menu to the one it started
+  with, and only the next backspace (or Esc / Ctrl-G) closes it; typing a space
+  still closes it.  Only printable characters and Backspace filter; the other
+  keys still close the menu.
 
 ### Notes
 
