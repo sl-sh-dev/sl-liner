@@ -91,6 +91,20 @@ impl From<&str> for Candidate {
     }
 }
 
+/// How a completion menu is shown and driven.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MenuStyle {
+    /// An inline list below the prompt with a movable highlight (the default).
+    /// Tab / Down / Ctrl-N move the highlight forward, Shift-Tab / Up / Ctrl-P
+    /// backward, Enter accepts the highlighted candidate (inserting it without
+    /// running the line), Esc / Ctrl-G closes without inserting.
+    #[default]
+    InlineList,
+    /// Cycle the candidate in place: each Tab replaces the word with the next
+    /// candidate (wrapping).
+    MenuComplete,
+}
+
 /// Provides completions for the word before the cursor (Tab).
 pub trait Completer {
     /// The candidates for `start` (each [`Candidate::text`] replaces `start`).

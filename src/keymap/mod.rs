@@ -77,6 +77,27 @@ pub trait KeyMap {
                 let _ = editor.finish_line();
                 return Err(io::Error::new(ErrorKind::UnexpectedEof, "ctrl-d"));
             }
+            // A completion menu is open: these keys drive the menu instead of
+            // their usual binding (and do not end the line).  Tab opens/moves
+            // and Enter accepts are handled by the shared bindings below.
+            (KeyCode::Down, None) | (KeyCode::Char('n'), Some(KeyMod::Ctrl))
+                if editor.completion_menu_open() =>
+            {
+                editor.move_completion(1)?;
+            }
+            (KeyCode::Up, None) | (KeyCode::Char('p'), Some(KeyMod::Ctrl))
+                if editor.completion_menu_open() =>
+            {
+                editor.move_completion(-1)?;
+            }
+            (KeyCode::Right, None) if editor.completion_menu_open() => {
+                editor.accept_completion()?;
+            }
+            (KeyCode::Esc, None) | (KeyCode::Char('g'), Some(KeyMod::Ctrl))
+                if editor.completion_menu_open() =>
+            {
+                editor.close_completion()?;
+            }
             _ if self.overrides_key(key, editor) => {
                 self.handle_key_core(key, editor)?;
                 editor.skip_completions_hint();

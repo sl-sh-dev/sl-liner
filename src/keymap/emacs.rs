@@ -231,7 +231,9 @@ fn emacs_move_word(ed: &mut Editor, direction: EmacsMoveDir) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Candidate, Completer, DefaultEditorRules, Editor, History, KeyMap, Prompt};
+    use crate::{
+        BasicCompleter, Candidate, Completer, DefaultEditorRules, Editor, History, KeyMap, Prompt,
+    };
     use sl_console::event::Key;
 
     fn simulate_key_codes<'a, 'b, M: KeyMap, I>(
@@ -274,6 +276,28 @@ mod tests {
         false
     }
 
+    /// Drive keys through a keymap with a real completer (the helpers above use
+    /// an empty completer, so they cannot exercise completion).
+    fn send_keys<'a, M: KeyMap, I>(
+        keymap: &mut M,
+        ed: &mut Editor<'a>,
+        completer: &mut dyn Completer,
+        keys: I,
+    ) -> bool
+    where
+        I: IntoIterator<Item = KeyCode>,
+    {
+        for code in keys {
+            if keymap
+                .handle_key(Key { code, mods: None }, ed, completer)
+                .unwrap()
+            {
+                return true;
+            }
+        }
+        false
+    }
+
     struct EmptyCompleter;
 
     impl Completer for EmptyCompleter {
@@ -309,6 +333,65 @@ mod tests {
 
         assert_eq!(ed.cursor(), 4);
         assert_eq!(String::from(ed), "done");
+    }
+
+    #[test]
+    fn completion_menu_keys_emacs() {
+        let mut out = Vec::new();
+        let mut history = History::new();
+        let mut buf = String::new();
+        let rules = DefaultEditorRules::default();
+        let mut ed = Editor::new(
+            &mut out,
+            Prompt::from("$ "),
+            None,
+            &mut history,
+            &mut buf,
+            &rules,
+        )
+        .unwrap();
+        let mut map = Emacs::new();
+        let mut completer = BasicCompleter::new(vec!["apple", "apricot", "avocado"]);
+        ed.insert_str_after_cursor("a").unwrap();
+
+        // Tab opens the menu (the common prefix is just "a", so it opens).
+        send_keys(&mut map, &mut ed, &mut completer, [KeyCode::Char('\t')]);
+        assert!(ed.completion_menu_open());
+
+        // Down moves the highlight to the second candidate; Enter accepts it
+        // without finishing the line (a second Enter runs it).
+        send_keys(&mut map, &mut ed, &mut completer, [KeyCode::Down]);
+        let done = send_keys(&mut map, &mut ed, &mut completer, [KeyCode::Char('\n')]);
+        assert!(!done);
+        assert!(!ed.completion_menu_open());
+        assert_eq!(ed.current_buffer().to_string(), "apricot");
+    }
+
+    #[test]
+    fn completion_menu_close_emacs() {
+        let mut out = Vec::new();
+        let mut history = History::new();
+        let mut buf = String::new();
+        let rules = DefaultEditorRules::default();
+        let mut ed = Editor::new(
+            &mut out,
+            Prompt::from("$ "),
+            None,
+            &mut history,
+            &mut buf,
+            &rules,
+        )
+        .unwrap();
+        let mut map = Emacs::new();
+        let mut completer = BasicCompleter::new(vec!["apple", "apricot", "avocado"]);
+        ed.insert_str_after_cursor("a").unwrap();
+
+        send_keys(&mut map, &mut ed, &mut completer, [KeyCode::Char('\t')]);
+        assert!(ed.completion_menu_open());
+        // Esc closes the menu without changing the line.
+        send_keys(&mut map, &mut ed, &mut completer, [KeyCode::Esc]);
+        assert!(!ed.completion_menu_open());
+        assert_eq!(ed.current_buffer().to_string(), "a");
     }
 
     #[test]
