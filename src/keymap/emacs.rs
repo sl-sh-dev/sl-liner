@@ -232,7 +232,8 @@ fn emacs_move_word(ed: &mut Editor, direction: EmacsMoveDir) -> io::Result<()> {
 mod tests {
     use super::*;
     use crate::{
-        BasicCompleter, Candidate, Completer, DefaultEditorRules, Editor, History, KeyMap, Prompt,
+        BasicCompleter, Candidate, Completer, DefaultEditorRules, Editor, History, KeyMap,
+        MenuStyle, Prompt,
     };
     use sl_console::event::Key;
 
@@ -390,6 +391,48 @@ mod tests {
         assert!(ed.completion_menu_open());
         // Esc closes the menu without changing the line.
         send_keys(&mut map, &mut ed, &mut completer, [KeyCode::Esc]);
+        assert!(!ed.completion_menu_open());
+        assert_eq!(ed.current_buffer().to_string(), "a");
+    }
+
+    #[test]
+    fn menu_complete_nav_keys_close_menu_without_corrupting() {
+        // In MenuComplete the InlineList navigation keys (Down/Up/Right) are not
+        // menu keys: they keep their usual binding and close the menu, instead
+        // of moving a highlight the cycle does not use (which would desync the
+        // tracked index from the buffer and insert the wrong candidate).
+        let mut out = Vec::new();
+        let mut history = History::new();
+        let mut buf = String::new();
+        let rules = DefaultEditorRules::default();
+        let mut ed = Editor::new(
+            &mut out,
+            Prompt::from("$ "),
+            None,
+            &mut history,
+            &mut buf,
+            &rules,
+        )
+        .unwrap();
+        ed.set_menu_style(MenuStyle::MenuComplete);
+        let mut map = Emacs::new();
+        let mut completer = BasicCompleter::new(vec!["apple", "apricot", "avocado"]);
+        ed.insert_str_after_cursor("a").unwrap();
+
+        // The menu opens (the common prefix "a" does not extend the word).
+        send_keys(&mut map, &mut ed, &mut completer, [KeyCode::Char('\t')]);
+        assert!(ed.completion_menu_open());
+        assert_eq!(ed.current_buffer().to_string(), "a");
+
+        // Down closes the menu and leaves the line intact.
+        send_keys(&mut map, &mut ed, &mut completer, [KeyCode::Down]);
+        assert!(!ed.completion_menu_open());
+        assert_eq!(ed.current_buffer().to_string(), "a");
+
+        // Right too (reopen the menu first).
+        send_keys(&mut map, &mut ed, &mut completer, [KeyCode::Char('\t')]);
+        assert!(ed.completion_menu_open());
+        send_keys(&mut map, &mut ed, &mut completer, [KeyCode::Right]);
         assert!(!ed.completion_menu_open());
         assert_eq!(ed.current_buffer().to_string(), "a");
     }

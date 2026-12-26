@@ -509,6 +509,11 @@ impl<'a> Editor<'a> {
         self.show_completions_hint.is_some()
     }
 
+    /// The current [`MenuStyle`].
+    pub fn menu_style(&self) -> MenuStyle {
+        self.menu_style
+    }
+
     /// The completion key (Tab).  With no menu open it gets the candidates and
     /// either inserts (none, one, or a common prefix that extends the word) or
     /// opens the menu; with a menu open it moves the highlight (InlineList) or

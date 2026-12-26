@@ -1,6 +1,6 @@
 //! Interface for Vi and Emacs KeyMaps
 use crate::editor::Enter;
-use crate::{Completer, Editor, Event, EventKind};
+use crate::{Completer, Editor, Event, EventKind, MenuStyle};
 use sl_console::event::{Key, KeyCode, KeyMod};
 use std::io::{self, ErrorKind};
 
@@ -80,17 +80,26 @@ pub trait KeyMap {
             // A completion menu is open: these keys drive the menu instead of
             // their usual binding (and do not end the line).  Tab opens/moves
             // and Enter accepts are handled by the shared bindings below.
+            // Moving/accepting only makes sense for the InlineList menu; in
+            // MenuComplete these keys keep their usual binding (and close the
+            // menu), so the cycle state (highlight index vs the buffer) is not
+            // disturbed.
             (KeyCode::Down, None) | (KeyCode::Char('n'), Some(KeyMod::Ctrl))
-                if editor.completion_menu_open() =>
+                if editor.completion_menu_open()
+                    && editor.menu_style() == MenuStyle::InlineList =>
             {
                 editor.move_completion(1)?;
             }
             (KeyCode::Up, None) | (KeyCode::Char('p'), Some(KeyMod::Ctrl))
-                if editor.completion_menu_open() =>
+                if editor.completion_menu_open()
+                    && editor.menu_style() == MenuStyle::InlineList =>
             {
                 editor.move_completion(-1)?;
             }
-            (KeyCode::Right, None) if editor.completion_menu_open() => {
+            (KeyCode::Right, None)
+                if editor.completion_menu_open()
+                    && editor.menu_style() == MenuStyle::InlineList =>
+            {
                 editor.accept_completion()?;
             }
             (KeyCode::Esc, None) | (KeyCode::Char('g'), Some(KeyMod::Ctrl))
