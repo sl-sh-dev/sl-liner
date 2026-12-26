@@ -652,6 +652,38 @@ impl<'a> Editor<'a> {
         }
     }
 
+    /// Re-query the completer for the word before the cursor and refresh the
+    /// open menu, so typing narrows the list and backspace widens it again
+    /// (live filtering).  The first candidate is highlighted.  The menu closes
+    /// when there is no word or nothing matches.  Does nothing if no menu is
+    /// open.  Only meaningful for [`MenuStyle::InlineList`].
+    pub fn refilter_completion(&mut self, handler: &mut dyn Completer) -> io::Result<()> {
+        if self.show_completions_hint.is_none() {
+            return Ok(());
+        }
+        let completions = match self.get_word_before_cursor(false) {
+            Some((start, end)) => {
+                // Copy the word out so the buffer borrow ends before the
+                // completer (and the menu below) is touched.
+                let word = {
+                    let buf = cur_buf!(self);
+                    buf.range_graphemes(start, end).slice().to_string()
+                };
+                let mut completions = handler.completions(word.as_str());
+                completions.sort_by(|a, b| a.text.cmp(&b.text));
+                completions.dedup_by(|a, b| a.text == b.text);
+                completions
+            }
+            None => Vec::new(),
+        };
+        if completions.is_empty() {
+            self.show_completions_hint = None;
+            return self.display_term();
+        }
+        self.show_completions_hint = Some((completions, Some(0)));
+        self.display_term()
+    }
+
     fn get_word_before_cursor(&self, ignore_space_before_cursor: bool) -> Option<(usize, usize)> {
         let (words, pos) = self.get_words_and_cursor_position();
         match pos {
@@ -1786,6 +1818,67 @@ mod tests {
         assert!(!ed.completion_menu_open());
         // The line is unchanged.
         assert_eq!(ed.current_buffer().to_string(), "a");
+    }
+
+    #[test]
+    fn test_refilter_narrows_to_matching_candidates() {
+        // refilter re-queries with the new word, so accepting takes a candidate
+        // that matches the typed prefix (not one from the list before typing).
+        let mut out = Vec::new();
+        let mut history = History::new();
+        let mut buf = String::new();
+        let rules = DefaultEditorRules::default();
+        let mut completer = crate::BasicCompleter::new(vec!["apple", "avocado"]);
+        let mut ed = new_editor(&mut out, &mut history, &mut buf, &rules);
+        ed.insert_str_after_cursor("a").unwrap();
+        ed.complete(&mut completer).unwrap(); // menu [apple, avocado], highlight apple
+        assert!(ed.completion_menu_open());
+        // Type "v": refilter narrows to [avocado]; accepting now takes avocado
+        // (without the refilter the highlight still points at "apple").
+        ed.insert_str_after_cursor("v").unwrap();
+        ed.refilter_completion(&mut completer).unwrap();
+        assert!(ed.completion_menu_open());
+        ed.accept_completion().unwrap();
+        assert_eq!(ed.current_buffer().to_string(), "avocado");
+    }
+
+    #[test]
+    fn test_refilter_updates_the_rendered_list() {
+        // The redraw after refilter shows the filtered candidate and not the
+        // one that no longer matches.
+        let mut out = Vec::new();
+        let mut history = History::new();
+        let mut buf = String::new();
+        let rules = DefaultEditorRules::default();
+        let mut completer = crate::BasicCompleter::new(vec!["apple", "avocado"]);
+        {
+            let mut ed = new_editor(&mut out, &mut history, &mut buf, &rules);
+            ed.insert_str_after_cursor("a").unwrap();
+            ed.complete(&mut completer).unwrap(); // menu [apple, avocado]
+            ed.insert_str_after_cursor("v").unwrap();
+            ed.refilter_completion(&mut completer).unwrap(); // -> [avocado]
+        }
+        let last = last_redraw(&out);
+        assert!(last.contains("avocado"), "{:?}", last);
+        assert!(!last.contains("apple"), "{:?}", last);
+    }
+
+    #[test]
+    fn test_refilter_closes_on_no_match() {
+        let mut out = Vec::new();
+        let mut history = History::new();
+        let mut buf = String::new();
+        let rules = DefaultEditorRules::default();
+        let mut completer = crate::BasicCompleter::new(vec!["apple", "avocado"]);
+        let mut ed = new_editor(&mut out, &mut history, &mut buf, &rules);
+        ed.insert_str_after_cursor("a").unwrap();
+        ed.complete(&mut completer).unwrap(); // menu [apple, avocado]
+        assert!(ed.completion_menu_open());
+        // A char that matches nothing closes the menu; the line keeps the input.
+        ed.insert_str_after_cursor("z").unwrap();
+        ed.refilter_completion(&mut completer).unwrap();
+        assert!(!ed.completion_menu_open());
+        assert_eq!(ed.current_buffer().to_string(), "az");
     }
 
     #[test]

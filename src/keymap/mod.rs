@@ -112,6 +112,25 @@ pub trait KeyMap {
                 editor.skip_completions_hint();
             }
             (KeyCode::Char('\t'), None) => editor.complete(handler)?,
+            // Typing (or backspacing) while the InlineList menu is open refilters
+            // the list to the word before the cursor instead of closing it: the
+            // list narrows as you type and widens again on backspace.  Control
+            // characters (Tab, Enter, ...) keep their own bindings.
+            (KeyCode::Char(c), None | Some(KeyMod::Shift))
+                if !c.is_control()
+                    && editor.completion_menu_open()
+                    && editor.menu_style() == MenuStyle::InlineList =>
+            {
+                self.handle_key_core(key, editor)?;
+                editor.refilter_completion(handler)?;
+            }
+            (KeyCode::Backspace, None)
+                if editor.completion_menu_open()
+                    && editor.menu_style() == MenuStyle::InlineList =>
+            {
+                self.handle_key_core(key, editor)?;
+                editor.refilter_completion(handler)?;
+            }
             // Alt-Enter inserts a newline (at the cursor) without ending the
             // line.
             (KeyCode::Char('\n'), Some(KeyMod::Alt)) => {

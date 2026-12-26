@@ -21,11 +21,12 @@ minor bump).
   `InlineList` (the default) shows an inline menu below the prompt: Tab / Down
   / Ctrl-N move the highlight forward, Shift-Tab / Up / Ctrl-P backward, Enter
   (or Right) accepts the highlighted candidate without running the line (a
-  second Enter runs it), Esc / Ctrl-G closes without inserting.  A single
-  candidate still inserts immediately.  `MenuComplete` keeps the previous
-  behavior (each Tab cycles the word in place).
-- `Editor::completion_menu_open()`, `move_completion()`, `accept_completion()`
-  and `close_completion()`.
+  second Enter runs it), Esc / Ctrl-G closes without inserting, and typing
+  narrows the list to the word before the cursor (backspace widens it again).
+  A single candidate still inserts immediately.  `MenuComplete` keeps the
+  previous behavior (each Tab cycles the word in place).
+- `Editor::completion_menu_open()`, `move_completion()`, `accept_completion()`,
+  `close_completion()` and `refilter_completion()`.
 - A description renders in a left-aligned column when any candidate has one;
   the packed multi-column grid is kept for plain completions (no description,
   no icon).  `FilenameCompleter` sets `kind` (File / Dir / Symlink).
@@ -41,12 +42,17 @@ minor bump).
 - The highlighted completion is rendered with reverse video (which inverts the
   terminal's own colors, respecting the theme) instead of a fixed black on
   white.
+- With the `InlineList` menu open, typing narrows the list to the word before
+  the cursor and backspace widens it again (the menu used to close on the next
+  key).  Only printable characters and Backspace filter; the other keys still
+  close the menu.
 
 ### Notes
 
-- In vi normal mode the menu keys `j` / `k` / `l` are not yet bound (a
-  transient keymap is planned); arrows, Enter and Esc / Ctrl-G work there.
-  emacs is complete.
+- The vi menu keys `j` / `k` / `l` are shelved (not planned).  Binding them was
+  too much overloading of the menu and not really needed: Tab / arrows plus
+  type-to-filter keep the hand on the home row.  In vi normal mode arrows,
+  Enter and Esc / Ctrl-G still drive the menu.
 
 ## 0.8.0
 

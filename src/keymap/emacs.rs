@@ -438,6 +438,70 @@ mod tests {
     }
 
     #[test]
+    fn typing_filters_the_open_menu() {
+        // With the InlineList menu open, typing narrows the list (the menu stays
+        // open) instead of closing it.
+        let mut out = Vec::new();
+        let mut history = History::new();
+        let mut buf = String::new();
+        let rules = DefaultEditorRules::default();
+        let mut ed = Editor::new(
+            &mut out,
+            Prompt::from("$ "),
+            None,
+            &mut history,
+            &mut buf,
+            &rules,
+        )
+        .unwrap();
+        let mut map = Emacs::new();
+        let mut completer = BasicCompleter::new(vec!["apple", "avocado", "banana"]);
+        ed.insert_str_after_cursor("a").unwrap();
+        // The menu opens on "a" ([apple, avocado]).
+        send_keys(&mut map, &mut ed, &mut completer, [KeyCode::Char('\t')]);
+        assert!(ed.completion_menu_open());
+        // Typing "v" filters to [avocado]; the menu stays open.
+        send_keys(&mut map, &mut ed, &mut completer, [KeyCode::Char('v')]);
+        assert!(ed.completion_menu_open());
+        assert_eq!(ed.current_buffer().to_string(), "av");
+        // Enter accepts the filtered candidate (a second Enter would run it).
+        send_keys(&mut map, &mut ed, &mut completer, [KeyCode::Char('\n')]);
+        assert_eq!(ed.current_buffer().to_string(), "avocado");
+        assert!(!ed.completion_menu_open());
+    }
+
+    #[test]
+    fn backspace_unfilters_the_open_menu() {
+        // Backspacing while the menu is open widens the list back out.
+        let mut out = Vec::new();
+        let mut history = History::new();
+        let mut buf = String::new();
+        let rules = DefaultEditorRules::default();
+        let mut ed = Editor::new(
+            &mut out,
+            Prompt::from("$ "),
+            None,
+            &mut history,
+            &mut buf,
+            &rules,
+        )
+        .unwrap();
+        let mut map = Emacs::new();
+        let mut completer = BasicCompleter::new(vec!["apple", "avocado", "banana"]);
+        ed.insert_str_after_cursor("a").unwrap();
+        send_keys(&mut map, &mut ed, &mut completer, [KeyCode::Char('\t')]); // [apple, avocado]
+        send_keys(&mut map, &mut ed, &mut completer, [KeyCode::Char('v')]); // -> [avocado]
+        assert_eq!(ed.current_buffer().to_string(), "av");
+        // Backspace widens back to [apple, avocado]; the menu stays open.
+        send_keys(&mut map, &mut ed, &mut completer, [KeyCode::Backspace]);
+        assert!(ed.completion_menu_open());
+        assert_eq!(ed.current_buffer().to_string(), "a");
+        // Accepting takes the first of the widened list ("apple").
+        send_keys(&mut map, &mut ed, &mut completer, [KeyCode::Char('\n')]);
+        assert_eq!(ed.current_buffer().to_string(), "apple");
+    }
+
+    #[test]
     fn move_cursor_left() {
         let mut out = Vec::new();
         let mut history = History::new();

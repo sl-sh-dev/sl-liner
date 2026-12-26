@@ -9,9 +9,10 @@
 //! * **Enter** inserts the highlighted candidate *without* running the line; a
 //!   **second Enter** runs it,
 //! * **Esc / Ctrl-G** closes the menu without inserting,
-//! * type a prefix (e.g. `gi`, `--`) to filter, and resize the terminal (or use
-//!   a narrow one) to see descriptions truncate with `>` and the list page with
-//!   `[first-last of total]`.
+//! * with the menu open, keep **typing** to narrow the list and **backspace** to
+//!   widen it again (or type a prefix like `gi` / `--` before pressing Tab),
+//! * resize the terminal (or use a narrow one) to see descriptions truncate with
+//!   `>` and the list page with `[first-last of total]`.
 //!
 //! Type `exit` (or Ctrl-D) to quit.
 
@@ -252,10 +253,10 @@ fn main() {
     let mut con = Context::new();
     con.set_completer(Box::new(DemoCompleter));
 
-    println!("completion demo — Tab to open the menu, Enter to accept, Enter again to run.");
     println!(
-        "Type a prefix to filter (e.g. gi, --), resize to see paging/clipping, `exit` to quit.\n"
+        "completion demo — Tab to open the menu, type to filter, Enter to accept, Enter again to run."
     );
+    println!("Backspace widens the list; resize to see paging/clipping; `exit` to quit.\n");
 
     loop {
         let res = con.read_line(Prompt::from("demo> "), None);
