@@ -137,7 +137,7 @@ pub use emacs::Emacs;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{DefaultEditorRules, History, Prompt};
+    use crate::{Candidate, DefaultEditorRules, History, Prompt};
     use sl_console::event::Key;
     use std::io::ErrorKind;
 
@@ -153,7 +153,7 @@ mod tests {
     struct EmptyCompleter;
 
     impl Completer for EmptyCompleter {
-        fn completions(&mut self, _start: &str) -> Vec<String> {
+        fn completions(&mut self, _start: &str) -> Vec<Candidate> {
             Vec::default()
         }
     }
@@ -242,7 +242,7 @@ mod tests {
     struct TwoCompleter;
 
     impl Completer for TwoCompleter {
-        fn completions(&mut self, _start: &str) -> Vec<String> {
+        fn completions(&mut self, _start: &str) -> Vec<Candidate> {
             vec!["foo".into(), "bar".into()]
         }
     }

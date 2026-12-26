@@ -7,7 +7,9 @@
 //! below).  The known differences are left out (see `known_difference`).
 //! Neovim empties the register when a c changes nothing (vim does not), the
 //! register is put back then.
-use crate::{Buffer, Completer, DefaultEditorRules, Editor, History, KeyMap, Prompt, keymap};
+use crate::{
+    Buffer, Candidate, Completer, DefaultEditorRules, Editor, History, KeyMap, Prompt, keymap,
+};
 use sl_console::event::{Key, KeyCode, KeyMod};
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -26,7 +28,7 @@ fn gbyte(s: &str, i: usize) -> usize {
 
 struct NoComp;
 impl Completer for NoComp {
-    fn completions(&mut self, _start: &str) -> Vec<String> {
+    fn completions(&mut self, _start: &str) -> Vec<Candidate> {
         vec![]
     }
 }

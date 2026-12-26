@@ -1,6 +1,6 @@
 use crate::context::ColorClosure;
 use crate::prompt::Prompt;
-use crate::{Buffer, Cursor, ScreenLayout, util};
+use crate::{Buffer, Candidate, Cursor, ScreenLayout, util};
 use sl_console::{clear, color, cursor};
 use std::fmt::Write;
 use std::io;
@@ -565,7 +565,7 @@ impl<'a> Terminal<'a> {
     /// there are more rows than fit the rows around the highlighted completion
     /// are shown followed by a status row.
     fn print_completion_list(
-        completions: &[String],
+        completions: &[Candidate],
         highlighted: Option<usize>,
         output_buf: &mut String,
         width: usize,
@@ -578,7 +578,7 @@ impl<'a> Terminal<'a> {
         let avail = width.saturating_sub(1).max(1);
         let completions: Vec<_> = completions
             .iter()
-            .map(|c| displayed_completion(c))
+            .map(|c| displayed_completion(&c.text))
             .collect();
         let max_word_width = completions.iter().map(|c| c.width()).max().unwrap_or(0);
         // Two spaces between columns (not after the last one).
@@ -698,7 +698,7 @@ impl<'a> Terminal<'a> {
     /// the number of rows used.
     pub fn maybe_write_completions(
         &mut self,
-        show_completions_hint: Option<&(Vec<String>, Option<usize>)>,
+        show_completions_hint: Option<&(Vec<Candidate>, Option<usize>)>,
         max_rows: usize,
     ) -> io::Result<usize> {
         // If we're cycling through completions, show those
@@ -1025,7 +1025,7 @@ mod tests {
         width: usize,
         max_rows: usize,
     ) -> (usize, String) {
-        let completions: Vec<String> = completions.iter().map(|s| s.to_string()).collect();
+        let completions: Vec<Candidate> = completions.iter().map(|s| Candidate::new(*s)).collect();
         let mut out = String::new();
         let rows =
             Terminal::print_completion_list(&completions, highlighted, &mut out, width, max_rows)

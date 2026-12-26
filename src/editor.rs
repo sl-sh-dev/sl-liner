@@ -7,7 +7,7 @@ use crate::cursor::CursorPosition;
 use crate::event::*;
 use crate::prompt::Prompt;
 use crate::{Buffer, Cursor};
-use crate::{Completer, EditorRules, Terminal, util};
+use crate::{Candidate, Completer, EditorRules, Terminal, util};
 use crate::{History, Metrics};
 
 /// Is g a newline (ends a line of a multi-line buffer)?
@@ -62,8 +62,8 @@ pub struct Editor<'a> {
     // Terminal is the interface editor uses to write to the actual terminal.
     term: Terminal<'a>,
 
-    // The next completion to suggest, or none
-    show_completions_hint: Option<(Vec<String>, Option<usize>)>,
+    // The candidates to suggest (and the selected index), or none
+    show_completions_hint: Option<(Vec<Candidate>, Option<usize>)>,
 
     // Show autosuggestions based on history
     show_autosuggestions: bool,
@@ -496,13 +496,13 @@ impl<'a> Editor<'a> {
             let i = i_in.map_or(0, |i| (i + 1) % completions.len());
 
             match i_in {
-                Some(x) if cur_buf!(self) == &Buffer::from(&completions[x][..]) => {
+                Some(x) if cur_buf!(self) == &Buffer::from(completions[x].text.as_str()) => {
                     self.cursor.reset(cur_buf_mut!(self));
                 }
                 _ => self.delete_word_before_cursor_no_display(),
             }
             self.cursor
-                .insert_str_after_cursor(cur_buf_mut!(self), &completions[i]);
+                .insert_str_after_cursor(cur_buf_mut!(self), &completions[i].text);
 
             self.show_completions_hint = Some((completions, Some(i)));
             return self.display_term();
@@ -518,8 +518,8 @@ impl<'a> Editor<'a> {
             };
 
             let mut completions = handler.completions(word);
-            completions.sort();
-            completions.dedup();
+            completions.sort_by(|a, b| a.text.cmp(&b.text));
+            completions.dedup_by(|a, b| a.text == b.text);
             (word, completions)
         };
 
@@ -530,12 +530,12 @@ impl<'a> Editor<'a> {
         } else if completions.len() == 1 {
             self.show_completions_hint = None;
             self.delete_word_before_cursor_no_display();
-            self.insert_str_after_cursor(completions[0].as_ref())
+            self.insert_str_after_cursor(completions[0].text.as_ref())
         } else {
             let common_prefix = util::find_longest_common_prefix(
                 &completions
                     .iter()
-                    .map(|x| x.chars().collect())
+                    .map(|x| x.text.chars().collect())
                     .collect::<Vec<Vec<char>>>()[..],
             );
 

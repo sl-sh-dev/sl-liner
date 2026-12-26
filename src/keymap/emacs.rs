@@ -16,7 +16,7 @@ use crate::cursor::CursorPosition;
 ///
 /// struct EmptyCompleter;
 /// impl Completer for EmptyCompleter {
-///     fn completions(&mut self, _start: &str) -> Vec<String> {
+///     fn completions(&mut self, _start: &str) -> Vec<Candidate> {
 ///         Vec::new()
 ///     }
 /// }
@@ -231,7 +231,7 @@ fn emacs_move_word(ed: &mut Editor, direction: EmacsMoveDir) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Completer, DefaultEditorRules, Editor, History, KeyMap, Prompt};
+    use crate::{Candidate, Completer, DefaultEditorRules, Editor, History, KeyMap, Prompt};
     use sl_console::event::Key;
 
     fn simulate_key_codes<'a, 'b, M: KeyMap, I>(
@@ -277,7 +277,7 @@ mod tests {
     struct EmptyCompleter;
 
     impl Completer for EmptyCompleter {
-        fn completions(&mut self, _start: &str) -> Vec<String> {
+        fn completions(&mut self, _start: &str) -> Vec<Candidate> {
             Vec::default()
         }
     }

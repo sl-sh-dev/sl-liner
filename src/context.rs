@@ -272,12 +272,12 @@ impl Context {
     /// Same as `Context.read_line()`, but passes the provided initial buffer to the editor.
     ///
     /// ```no_run
-    /// use sl_liner::{Context, Completer, Prompt};
+    /// use sl_liner::{Candidate, Completer, Context, Prompt};
     ///
     /// struct EmptyCompleter;
     ///
     /// impl Completer for EmptyCompleter {
-    ///     fn completions(&mut self, _start: &str) -> Vec<String> {
+    ///     fn completions(&mut self, _start: &str) -> Vec<Candidate> {
     ///         Vec::new()
     ///     }
     /// }

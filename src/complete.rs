@@ -1,10 +1,100 @@
 use super::event::Event;
 use std::path::PathBuf;
 
+/// A coarse class of candidate, for a marker glyph/color and grouping. Covers
+/// bash `complete -A` actions and common zsh tags; [`Kind::Other`] is the
+/// catch-all so a new source needs no reshape of this enum.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Kind {
+    /// An executable found on `PATH`.
+    Command,
+    /// A shell builtin.
+    Builtin,
+    /// An alias.
+    Alias,
+    /// A shell function.
+    Function,
+    /// A reserved word.
+    Keyword,
+    /// A shell variable (`$VAR`).
+    Variable,
+    /// A file.
+    File,
+    /// A directory.
+    Dir,
+    /// A symbolic link.
+    Symlink,
+    /// A command option (`--foo`, `-x`).
+    Option,
+    /// A host name.
+    Hostname,
+    /// A user.
+    User,
+    /// A group.
+    Group,
+    /// A signal (for `kill` and the like).
+    Signal,
+    /// Anything else: a zsh tag, a host-defined class, a rare bash action.
+    Other(String),
+}
+
+/// One completion candidate: the text inserted into the line, plus optional
+/// presentation metadata (description, kind, group, icon).
+///
+/// `text` replaces the word being completed. The other fields are shown
+/// alongside it (a description column, a kind marker) and are ignored by a
+/// completer that has nothing to add.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Candidate {
+    /// Text inserted into the line (replaces the word being completed).
+    pub text: String,
+    /// Optional description shown alongside `text`.
+    pub desc: Option<String>,
+    /// Optional class, for a marker glyph/color and grouping.
+    pub kind: Option<Kind>,
+    /// Optional grouping heading (rendered as a section label / sort key).
+    pub group: Option<String>,
+    /// Optional icon glyph. Rendered only if enabled; must be width-aware.
+    pub icon: Option<String>,
+}
+
+impl Candidate {
+    /// A candidate with only `text`.
+    pub fn new(text: impl Into<String>) -> Self {
+        Candidate {
+            text: text.into(),
+            desc: None,
+            kind: None,
+            group: None,
+            icon: None,
+        }
+    }
+
+    /// A candidate with a description shown alongside `text`.
+    pub fn described(text: impl Into<String>, desc: impl Into<String>) -> Self {
+        Candidate {
+            desc: Some(desc.into()),
+            ..Candidate::new(text)
+        }
+    }
+}
+
+impl From<String> for Candidate {
+    fn from(text: String) -> Self {
+        Candidate::new(text)
+    }
+}
+
+impl From<&str> for Candidate {
+    fn from(text: &str) -> Self {
+        Candidate::new(text)
+    }
+}
+
 /// Provides completions for the word before the cursor (Tab).
 pub trait Completer {
-    /// The completions for start (each replaces start).
-    fn completions(&mut self, start: &str) -> Vec<String>;
+    /// The candidates for `start` (each [`Candidate::text`] replaces `start`).
+    fn completions(&mut self, start: &str) -> Vec<Candidate>;
     /// Called for editor events (see [`EventKind`](crate::EventKind)).
     fn on_event(&mut self, _event: Event) {}
 }
@@ -20,7 +110,7 @@ impl EmptyCompleter {
 }
 
 impl Completer for EmptyCompleter {
-    fn completions(&mut self, _start: &str) -> Vec<String> {
+    fn completions(&mut self, _start: &str) -> Vec<Candidate> {
         Vec::new()
     }
 }
@@ -39,11 +129,11 @@ impl BasicCompleter {
 }
 
 impl Completer for BasicCompleter {
-    fn completions(&mut self, start: &str) -> Vec<String> {
+    fn completions(&mut self, start: &str) -> Vec<Candidate> {
         self.prefixes
             .iter()
             .filter(|s| s.starts_with(start))
-            .cloned()
+            .map(|s| Candidate::new(s.clone()))
             .collect()
     }
 }
@@ -73,7 +163,7 @@ impl FilenameCompleter {
 
     /// The completions, windows selects Windows path conventions (a separate
     /// argument so they can be tested anywhere).
-    fn complete(&self, start: &str, windows: bool) -> Vec<String> {
+    fn complete(&self, start: &str, windows: bool) -> Vec<Candidate> {
         let is_sep = |c: char| c == '/' || (windows && c == '\\');
         let (quote, word) = match start.chars().next() {
             Some(q @ ('"' | '\'')) => {
@@ -130,7 +220,7 @@ impl FilenameCompleter {
         } else {
             prefix.to_lowercase()
         };
-        let mut matches = vec![];
+        let mut matches: Vec<Candidate> = vec![];
         for entry in read_dir.flatten() {
             let file_name = entry.file_name().to_string_lossy().into_owned();
             let matched = if self.case_sensitive {
@@ -146,12 +236,12 @@ impl FilenameCompleter {
             if entry.path().is_dir() {
                 completion.push(sep);
             }
-            matches.push(match quote {
+            matches.push(Candidate::new(match quote {
                 Some(q) => format!("{}{}", q, completion),
                 // No backslash escapes on Windows, quote instead.
                 None if windows && completion.contains(' ') => format!("\"{}", completion),
                 None => completion.replace(' ', r"\ "),
-            });
+            }));
         }
 
         matches
@@ -171,7 +261,7 @@ impl Completer for FilenameCompleter {
     /// escaped with a backslash (on Windows the completion starts with a "
     /// instead, backslash is a path separator).  Directories end with a / (on
     /// Windows with the last separator typed, \ if none).
-    fn completions(&mut self, start: &str) -> Vec<String> {
+    fn completions(&mut self, start: &str) -> Vec<Candidate> {
         self.complete(start, cfg!(windows))
     }
 }
@@ -210,16 +300,35 @@ mod tests {
         }
     }
 
-    /// Completions with unix conventions (on any platform).
+    /// Completions with unix conventions (on any platform), as text.
     fn complete(completer: &mut FilenameCompleter, start: &str) -> Vec<String> {
-        let mut res = completer.complete(start, false);
+        let mut res: Vec<String> = completer
+            .complete(start, false)
+            .into_iter()
+            .map(|c| c.text)
+            .collect();
         res.sort();
         res
     }
 
-    /// Completions with Windows conventions (on any platform).
+    /// Completions with Windows conventions (on any platform), as text.
     fn complete_win(completer: &mut FilenameCompleter, start: &str) -> Vec<String> {
-        let mut res = completer.complete(start, true);
+        let mut res: Vec<String> = completer
+            .complete(start, true)
+            .into_iter()
+            .map(|c| c.text)
+            .collect();
+        res.sort();
+        res
+    }
+
+    /// A completer's candidate texts, sorted (for trait-level assertions).
+    fn texts(completer: &mut impl Completer, start: &str) -> Vec<String> {
+        let mut res: Vec<String> = completer
+            .completions(start)
+            .into_iter()
+            .map(|c| c.text)
+            .collect();
         res.sort();
         res
     }
@@ -297,10 +406,34 @@ mod tests {
     #[test]
     fn test_basic_and_empty_completer() {
         let mut c = BasicCompleter::new(vec!["apple", "apricot", "banana"]);
-        assert_eq!(c.completions("ap"), vec!["apple", "apricot"]);
-        assert_eq!(c.completions("x"), Vec::<String>::new());
+        assert_eq!(texts(&mut c, "ap"), vec!["apple", "apricot"]);
+        assert!(texts(&mut c, "x").is_empty());
         let mut c = EmptyCompleter::new();
         assert!(c.completions("a").is_empty());
+    }
+
+    #[test]
+    fn test_candidate_constructors() {
+        let c = Candidate::new("foo");
+        assert_eq!(c.text, "foo");
+        assert!(c.desc.is_none() && c.kind.is_none() && c.group.is_none() && c.icon.is_none());
+
+        let d = Candidate::described("foo", "a description");
+        assert_eq!(d.text, "foo");
+        assert_eq!(d.desc.as_deref(), Some("a description"));
+        assert!(d.kind.is_none() && d.group.is_none() && d.icon.is_none());
+
+        // From<String> and From<&str>.
+        let f: Candidate = String::from("bar").into();
+        assert_eq!(f.text, "bar");
+        let g: Candidate = "baz".into();
+        assert_eq!(g.text, "baz");
+
+        // A built-in completer's candidates carry only their text for now.
+        let mut b = BasicCompleter::new(vec!["apple", "apricot"]);
+        let cs = b.completions("ap");
+        assert_eq!(cs.len(), 2);
+        assert!(cs.iter().all(|c| c.desc.is_none() && c.kind.is_none()));
     }
 
     #[test]
@@ -333,16 +466,12 @@ mod tests {
         let dir = TestDir::new("complete_win_paths");
         let mut c = FilenameCompleter::new(Some(dir.0.clone()));
         assert_eq!(complete(&mut c, "subdir\\in"), Vec::<String>::new());
-        let mut res = c.completions("subdir\\in");
-        res.sort();
-        assert_eq!(res, vec!["subdir\\inner.txt"]);
-        let mut res = c.completions("FOO.");
-        res.sort();
-        assert_eq!(res, vec!["Foo.md", "foo.txt"]);
+        assert_eq!(texts(&mut c, "subdir\\in"), vec!["subdir\\inner.txt"]);
+        assert_eq!(texts(&mut c, "FOO."), vec!["Foo.md", "foo.txt"]);
         let mut sub = FilenameCompleter::new(Some(dir.0.join("subdir")));
-        assert!(sub.completions("..").contains(&"..\\foo.txt".to_string()));
+        assert!(texts(&mut sub, "..").contains(&"..\\foo.txt".to_string()));
         // Absolute with a drive.
         let start = format!("{}\\subdir\\in", dir.0.to_string_lossy());
-        assert_eq!(c.completions(&start), vec![format!("{}ner.txt", start)]);
+        assert_eq!(texts(&mut c, &start), vec![format!("{}ner.txt", start)]);
     }
 }
