@@ -121,15 +121,32 @@ pub trait KeyMap {
                     && editor.completion_menu_open()
                     && editor.menu_style() == MenuStyle::InlineList =>
             {
-                self.handle_key_core(key, editor)?;
-                editor.refilter_completion(handler)?;
+                // Insert the character and recompute the list, drawing once at
+                // the end.  Holding the display suppresses the intermediate
+                // redraw from the insert (the new character over the old list).
+                // The release is captured (not `?`-propagated) and the work
+                // error is reported first, so a failed step still redraws
+                // instead of leaving the display held.
+                editor.hold_display(true)?;
+                let result = self
+                    .handle_key_core(key, editor)
+                    .and_then(|()| editor.refilter_completion(handler));
+                let shown = editor.hold_display(false);
+                result?;
+                shown?;
             }
             (KeyCode::Backspace, None)
                 if editor.completion_menu_open()
                     && editor.menu_style() == MenuStyle::InlineList =>
             {
-                self.handle_key_core(key, editor)?;
-                editor.refilter_completion(handler)?;
+                // Same single-redraw hold as the Char arm above.
+                editor.hold_display(true)?;
+                let result = self
+                    .handle_key_core(key, editor)
+                    .and_then(|()| editor.refilter_completion(handler));
+                let shown = editor.hold_display(false);
+                result?;
+                shown?;
             }
             // Alt-Enter inserts a newline (at the cursor) without ending the
             // line.
