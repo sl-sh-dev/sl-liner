@@ -1,12 +1,13 @@
 //! Multi-line editing tests (buffers with newlines).
 use crate::{
-    BasicCompleter, Completer, DefaultEditorRules, Editor, History, KeyMap, Prompt, keymap,
+    BasicCompleter, Candidate, Completer, DefaultEditorRules, Editor, History, KeyMap, Prompt,
+    keymap,
 };
 use sl_console::event::{Key, KeyCode, KeyMod};
 
 struct NoComp;
 impl Completer for NoComp {
-    fn completions(&mut self, _start: &str) -> Vec<String> {
+    fn completions(&mut self, _start: &str) -> Vec<Candidate> {
         vec![]
     }
 }
@@ -97,7 +98,7 @@ fn complete_word_gets_word_only() {
     // newline and x).
     struct One(Vec<String>);
     impl Completer for One {
-        fn completions(&mut self, start: &str) -> Vec<String> {
+        fn completions(&mut self, start: &str) -> Vec<Candidate> {
             self.0.push(start.to_string());
             vec!["println".into()]
         }
@@ -1212,7 +1213,7 @@ mod vi_lines3 {
 
 struct TwoComp;
 impl Completer for TwoComp {
-    fn completions(&mut self, _start: &str) -> Vec<String> {
+    fn completions(&mut self, _start: &str) -> Vec<Candidate> {
         vec!["foo".into(), "bar".into()]
     }
 }

@@ -15,7 +15,7 @@ use sl_liner::{
     Buffer, DefaultEditorRules, DefaultWordDivideRule, NewlineRule, keymap,
     last_non_ws_char_was_not_backslash,
 };
-use sl_liner::{Completer, Context, Event, EventKind, FilenameCompleter, Prompt};
+use sl_liner::{Candidate, Completer, Context, Event, EventKind, FilenameCompleter, Prompt};
 
 // Highlight every "dodo" in the line.  Called with the text before it is
 // written to the screen.
@@ -33,7 +33,7 @@ struct CommentCompleter {
 }
 
 impl Completer for CommentCompleter {
-    fn completions(&mut self, start: &str) -> Vec<String> {
+    fn completions(&mut self, start: &str) -> Vec<Candidate> {
         if let Some(inner) = &mut self.inner {
             inner.completions(start)
         } else {

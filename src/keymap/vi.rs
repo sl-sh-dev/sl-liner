@@ -387,7 +387,7 @@ where
 ///
 /// struct EmptyCompleter;
 /// impl Completer for EmptyCompleter {
-///     fn completions(&mut self, _start: &str) -> Vec<String> {
+///     fn completions(&mut self, _start: &str) -> Vec<Candidate> {
 ///         Vec::new()
 ///     }
 /// }
@@ -2275,7 +2275,9 @@ impl KeyMap for Vi {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Buffer, Completer, DefaultEditorRules, Editor, History, KeyMap, Prompt};
+    use crate::{
+        Buffer, Candidate, Completer, DefaultEditorRules, Editor, History, KeyMap, Prompt,
+    };
 
     fn simulate_key_codes<'a, 'b, M: KeyMap, I>(
         keymap: &mut M,
@@ -2320,7 +2322,7 @@ mod tests {
     struct EmptyCompleter;
 
     impl Completer for EmptyCompleter {
-        fn completions(&mut self, _start: &str) -> Vec<String> {
+        fn completions(&mut self, _start: &str) -> Vec<Candidate> {
             Vec::default()
         }
     }

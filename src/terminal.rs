@@ -1,7 +1,7 @@
 use crate::context::ColorClosure;
 use crate::prompt::Prompt;
-use crate::{Buffer, Cursor, ScreenLayout, util};
-use sl_console::{clear, color, cursor};
+use crate::{Buffer, Candidate, Cursor, ScreenLayout, util};
+use sl_console::{clear, color, cursor, style};
 use std::fmt::Write;
 use std::io;
 use unicode_segmentation::UnicodeSegmentation;
@@ -412,6 +412,18 @@ fn truncate_to_width(s: &str, max_width: usize) -> String {
     res
 }
 
+/// Turn on the highlight for a completion: reverse video (SGR 7), which
+/// inverts the terminal's own colors, so it respects the user's theme rather
+/// than forcing a foreground/background pair.
+fn highlight_open(output_buf: &mut String) -> io::Result<()> {
+    write!(output_buf, "{}", style::Invert).map_err(fmt_io_err)
+}
+
+/// Turn the completion highlight off (SGR 27).
+fn highlight_close(output_buf: &mut String) -> io::Result<()> {
+    write!(output_buf, "{}", style::NoInvert).map_err(fmt_io_err)
+}
+
 impl<'a> Terminal<'a> {
     pub fn new(
         closure: Option<ColorClosure>,
@@ -565,7 +577,7 @@ impl<'a> Terminal<'a> {
     /// there are more rows than fit the rows around the highlighted completion
     /// are shown followed by a status row.
     fn print_completion_list(
-        completions: &[String],
+        completions: &[Candidate],
         highlighted: Option<usize>,
         output_buf: &mut String,
         width: usize,
@@ -574,11 +586,25 @@ impl<'a> Terminal<'a> {
         if completions.is_empty() {
             return Ok(0);
         }
+        // A description or an icon needs the single-column layout: a
+        // description column does not fit between the packed grid columns.
+        if completions
+            .iter()
+            .any(|c| c.desc.is_some() || c.icon.is_some())
+        {
+            return Self::print_completion_list_detailed(
+                completions,
+                highlighted,
+                output_buf,
+                width,
+                max_rows,
+            );
+        }
         // Never write to the last column.
         let avail = width.saturating_sub(1).max(1);
         let completions: Vec<_> = completions
             .iter()
-            .map(|c| displayed_completion(c))
+            .map(|c| displayed_completion(&c.text))
             .collect();
         let max_word_width = completions.iter().map(|c| c.width()).max().unwrap_or(0);
         // Two spaces between columns (not after the last one).
@@ -618,23 +644,11 @@ impl<'a> Terminal<'a> {
                 let text = truncate_to_width(com, max_width);
                 let highlight = Some(index) == highlighted;
                 if highlight {
-                    write!(
-                        output_buf,
-                        "{}{}",
-                        color::Black.fg_str(),
-                        color::White.bg_str()
-                    )
-                    .map_err(fmt_io_err)?;
+                    highlight_open(output_buf)?;
                 }
                 output_buf.push_str(&text);
                 if highlight {
-                    write!(
-                        output_buf,
-                        "{}{}",
-                        color::Reset.bg_str(),
-                        color::Reset.fg_str()
-                    )
-                    .map_err(fmt_io_err)?;
+                    highlight_close(output_buf)?;
                 }
                 if !last_col {
                     output_buf.push_str(&" ".repeat(col_width - text.width()));
@@ -646,6 +660,98 @@ impl<'a> Terminal<'a> {
             let first = first_row * cols + 1;
             let last = ((first_row + num_rows) * cols).min(completions.len());
             let line = format!("[{}-{} of {}]", first, last, completions.len());
+            output_buf.push_str("\r\n");
+            output_buf.push_str(&truncate_to_width(&line, avail));
+            rows_written += 1;
+        }
+
+        Ok(rows_written)
+    }
+
+    /// A single-column list with a description column, used when a candidate
+    /// carries a description or an icon (the packed grid has no room for a
+    /// column).  Each row is the text (with its icon) padded to the widest,
+    /// then the description left-aligned in its own column; the highlighted row
+    /// is rendered in reverse video.  When there are more candidates than fit,
+    /// a page around the highlighted one is shown followed by a
+    /// `[first-last of total]` marker.
+    fn print_completion_list_detailed(
+        completions: &[Candidate],
+        highlighted: Option<usize>,
+        output_buf: &mut String,
+        width: usize,
+        max_rows: usize,
+    ) -> io::Result<usize> {
+        if completions.is_empty() {
+            return Ok(0);
+        }
+        // Never write to the last column.
+        let avail = width.saturating_sub(1).max(1);
+
+        // The description column starts after the widest text (plus its icon)
+        // and a gap; only show it when there is room and some candidate has one.
+        let gap = 2;
+        let max_text_width = completions
+            .iter()
+            .map(|c| {
+                c.icon.as_ref().map_or(0, |i| i.width()) + displayed_completion(&c.text).width()
+            })
+            .max()
+            .unwrap_or(0);
+        let desc_start = max_text_width + gap;
+        let desc_avail = avail.saturating_sub(desc_start);
+        let show_desc = desc_avail >= 1 && completions.iter().any(|c| c.desc.is_some());
+
+        // Window around the highlighted candidate, reserving a row for the status.
+        let total = completions.len();
+        let max_rows = max_rows.max(1);
+        let (first_row, num_rows, status) = if total <= max_rows {
+            (0, total, false)
+        } else {
+            let status = max_rows > 1;
+            let page_rows = if status { max_rows - 1 } else { 1 };
+            let highlighted_row = highlighted.unwrap_or(0);
+            let first_row = (highlighted_row / page_rows) * page_rows;
+            (first_row, page_rows.min(total - first_row), status)
+        };
+
+        let mut rows_written = 0;
+        for (index, c) in completions
+            .iter()
+            .enumerate()
+            .skip(first_row)
+            .take(num_rows)
+        {
+            if rows_written > 0 {
+                output_buf.push_str("\r\n");
+            }
+            let highlight = Some(index) == highlighted;
+            if highlight {
+                highlight_open(output_buf)?;
+            }
+            // The text (with its icon), truncated to the room it has.
+            let text_room = if show_desc { max_text_width } else { avail };
+            let mut row = String::new();
+            if let Some(icon) = &c.icon {
+                row.push_str(icon);
+            }
+            row.push_str(&displayed_completion(&c.text));
+            let row = truncate_to_width(&row, text_room);
+            output_buf.push_str(&row);
+            if show_desc && let Some(desc) = &c.desc {
+                let pad = desc_start.saturating_sub(util::text_width(&row));
+                output_buf.push_str(&" ".repeat(pad));
+                output_buf.push_str(&truncate_to_width(desc, desc_avail));
+            }
+            if highlight {
+                highlight_close(output_buf)?;
+            }
+            rows_written += 1;
+        }
+        if status {
+            let first = first_row + 1;
+            let last = (first_row + num_rows).min(total);
+            let line = format!("[{}-{} of {}]", first, last, total);
             output_buf.push_str("\r\n");
             output_buf.push_str(&truncate_to_width(&line, avail));
             rows_written += 1;
@@ -698,7 +804,7 @@ impl<'a> Terminal<'a> {
     /// the number of rows used.
     pub fn maybe_write_completions(
         &mut self,
-        show_completions_hint: Option<&(Vec<String>, Option<usize>)>,
+        show_completions_hint: Option<&(Vec<Candidate>, Option<usize>)>,
         max_rows: usize,
     ) -> io::Result<usize> {
         // If we're cycling through completions, show those
@@ -1025,7 +1131,26 @@ mod tests {
         width: usize,
         max_rows: usize,
     ) -> (usize, String) {
-        let completions: Vec<String> = completions.iter().map(|s| s.to_string()).collect();
+        let completions: Vec<Candidate> = completions.iter().map(|s| Candidate::new(*s)).collect();
+        let mut out = String::new();
+        let rows =
+            Terminal::print_completion_list(&completions, highlighted, &mut out, width, max_rows)
+                .unwrap();
+        (rows, out)
+    }
+
+    /// The same, for candidates that carry a description (the detailed
+    /// single-column layout).
+    fn completion_list_desc(
+        completions: &[(&str, &str)],
+        highlighted: Option<usize>,
+        width: usize,
+        max_rows: usize,
+    ) -> (usize, String) {
+        let completions: Vec<Candidate> = completions
+            .iter()
+            .map(|(text, desc)| Candidate::described(*text, *desc))
+            .collect();
         let mut out = String::new();
         let rows =
             Terminal::print_completion_list(&completions, highlighted, &mut out, width, max_rows)
@@ -1108,6 +1233,65 @@ mod tests {
         assert_eq!(rows, 1);
         assert!(out.contains("005"));
         assert!(!out.contains("of 100"));
+    }
+
+    #[test]
+    fn test_completion_list_descriptions() {
+        // A description switches to the single-column layout, one candidate per
+        // row, with the description left-aligned in its own column.
+        let (rows, out) = completion_list_desc(
+            &[("git", "version control"), ("gist", "publish gists")],
+            None,
+            40,
+            24,
+        );
+        assert_eq!(rows, 2, "{:?}", out);
+        assert!(out.contains("version control"), "{:?}", out);
+        assert!(out.contains("publish gists"), "{:?}", out);
+        // Both descriptions start at the same column (after "gist" + gap).
+        let lines: Vec<&str> = out.split("\r\n").collect();
+        // git (3) is padded to the width of gist (4), so the two text fields
+        // differ by one space and the descriptions align.
+        assert!(lines[0].contains("git   "), "{:?}", lines[0]);
+        assert!(lines[1].contains("gist  "), "{:?}", lines[1]);
+        check_rows(rows, &out, 40);
+    }
+
+    #[test]
+    fn test_completion_list_desc_highlight_and_clip() {
+        // The highlighted row is rendered (it gets an attribute, so the line
+        // differs from an unhighlighted one).
+        let (_, hl) = completion_list_desc(&[("aaa", "x"), ("bbb", "y")], Some(0), 40, 24);
+        let (_, plain) = completion_list_desc(&[("aaa", "x"), ("bbb", "y")], None, 40, 24);
+        assert_ne!(hl, plain, "highlight should add an attribute");
+        // A long description is truncated to the width (with the marker).
+        let long = "d".repeat(100);
+        let (rows, out) = completion_list_desc(&[("cmd", long.as_str())], None, 20, 24);
+        assert_eq!(rows, 1);
+        check_rows(rows, &out, 20);
+        assert!(out.contains(TRUNCATED), "{:?}", out);
+    }
+
+    #[test]
+    fn test_completion_list_desc_paging() {
+        // More candidates than rows: a page around the highlighted one, with a
+        // status marker.
+        let completions: Vec<(String, String)> = (0..100)
+            .map(|i| (format!("{:03}", i), format!("desc {:03}", i)))
+            .collect();
+        let refs: Vec<(&str, &str)> = completions
+            .iter()
+            .map(|(t, d)| (t.as_str(), d.as_str()))
+            .collect();
+        let (rows, out) = completion_list_desc(&refs, None, 40, 10);
+        assert_eq!(rows, 10);
+        check_rows(rows, &out, 40);
+        assert!(out.ends_with("]"), "{:?}", out);
+        assert!(out.contains("of 100"), "{:?}", out);
+        // The page with the highlighted candidate is shown.
+        let (rows, out) = completion_list_desc(&refs, Some(50), 40, 10);
+        assert_eq!(rows, 10);
+        assert!(out.contains("050"), "{:?}", out);
     }
 
     #[test]

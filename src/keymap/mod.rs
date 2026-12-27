@@ -1,6 +1,6 @@
 //! Interface for Vi and Emacs KeyMaps
 use crate::editor::Enter;
-use crate::{Completer, Editor, Event, EventKind};
+use crate::{Completer, Editor, Event, EventKind, MenuStyle};
 use sl_console::event::{Key, KeyCode, KeyMod};
 use std::io::{self, ErrorKind};
 
@@ -77,11 +77,77 @@ pub trait KeyMap {
                 let _ = editor.finish_line();
                 return Err(io::Error::new(ErrorKind::UnexpectedEof, "ctrl-d"));
             }
+            // A completion menu is open: these keys drive the menu instead of
+            // their usual binding (and do not end the line).  Tab opens/moves
+            // and Enter accepts are handled by the shared bindings below.
+            // Moving/accepting only makes sense for the InlineList menu; in
+            // MenuComplete these keys keep their usual binding (and close the
+            // menu), so the cycle state (highlight index vs the buffer) is not
+            // disturbed.
+            (KeyCode::Down, None) | (KeyCode::Char('n'), Some(KeyMod::Ctrl))
+                if editor.completion_menu_open()
+                    && editor.menu_style() == MenuStyle::InlineList =>
+            {
+                editor.move_completion(1)?;
+            }
+            (KeyCode::Up, None) | (KeyCode::Char('p'), Some(KeyMod::Ctrl))
+                if editor.completion_menu_open()
+                    && editor.menu_style() == MenuStyle::InlineList =>
+            {
+                editor.move_completion(-1)?;
+            }
+            (KeyCode::Right, None)
+                if editor.completion_menu_open()
+                    && editor.menu_style() == MenuStyle::InlineList =>
+            {
+                editor.accept_completion()?;
+            }
+            (KeyCode::Esc, None) | (KeyCode::Char('g'), Some(KeyMod::Ctrl))
+                if editor.completion_menu_open() =>
+            {
+                editor.close_completion()?;
+            }
             _ if self.overrides_key(key, editor) => {
                 self.handle_key_core(key, editor)?;
                 editor.skip_completions_hint();
             }
             (KeyCode::Char('\t'), None) => editor.complete(handler)?,
+            // Typing (or backspacing) while the InlineList menu is open refilters
+            // the list to the word before the cursor instead of closing it: the
+            // list narrows as you type and widens again on backspace.  Control
+            // characters (Tab, Enter, ...) keep their own bindings.
+            (KeyCode::Char(c), None | Some(KeyMod::Shift))
+                if !c.is_control()
+                    && editor.completion_menu_open()
+                    && editor.menu_style() == MenuStyle::InlineList =>
+            {
+                // Insert the character and recompute the list, drawing once at
+                // the end.  Holding the display suppresses the intermediate
+                // redraw from the insert (the new character over the old list).
+                // The release is captured (not `?`-propagated) and the work
+                // error is reported first, so a failed step still redraws
+                // instead of leaving the display held.
+                editor.hold_display(true)?;
+                let result = self
+                    .handle_key_core(key, editor)
+                    .and_then(|()| editor.refilter_completion(handler));
+                let shown = editor.hold_display(false);
+                result?;
+                shown?;
+            }
+            (KeyCode::Backspace, None)
+                if editor.completion_menu_open()
+                    && editor.menu_style() == MenuStyle::InlineList =>
+            {
+                // Same single-redraw hold as the Char arm above.
+                editor.hold_display(true)?;
+                let result = self
+                    .handle_key_core(key, editor)
+                    .and_then(|()| editor.refilter_completion(handler));
+                let shown = editor.hold_display(false);
+                result?;
+                shown?;
+            }
             // Alt-Enter inserts a newline (at the cursor) without ending the
             // line.
             (KeyCode::Char('\n'), Some(KeyMod::Alt)) => {
@@ -137,7 +203,7 @@ pub use emacs::Emacs;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{DefaultEditorRules, History, Prompt};
+    use crate::{Candidate, DefaultEditorRules, History, Prompt};
     use sl_console::event::Key;
     use std::io::ErrorKind;
 
@@ -153,7 +219,7 @@ mod tests {
     struct EmptyCompleter;
 
     impl Completer for EmptyCompleter {
-        fn completions(&mut self, _start: &str) -> Vec<String> {
+        fn completions(&mut self, _start: &str) -> Vec<Candidate> {
             Vec::default()
         }
     }
@@ -242,7 +308,7 @@ mod tests {
     struct TwoCompleter;
 
     impl Completer for TwoCompleter {
-        fn completions(&mut self, _start: &str) -> Vec<String> {
+        fn completions(&mut self, _start: &str) -> Vec<Candidate> {
             vec!["foo".into(), "bar".into()]
         }
     }

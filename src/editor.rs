@@ -7,7 +7,7 @@ use crate::cursor::CursorPosition;
 use crate::event::*;
 use crate::prompt::Prompt;
 use crate::{Buffer, Cursor};
-use crate::{Completer, EditorRules, Terminal, util};
+use crate::{Candidate, Completer, EditorRules, MenuStyle, Terminal, util};
 use crate::{History, Metrics};
 
 /// Is g a newline (ends a line of a multi-line buffer)?
@@ -62,8 +62,13 @@ pub struct Editor<'a> {
     // Terminal is the interface editor uses to write to the actual terminal.
     term: Terminal<'a>,
 
-    // The next completion to suggest, or none
-    show_completions_hint: Option<(Vec<String>, Option<usize>)>,
+    // The candidates to suggest (and the selected index), or none
+    show_completions_hint: Option<(Vec<Candidate>, Option<usize>)>,
+    // The word the completion menu was opened with, so backspacing back over
+    // the filter can return the menu to the one it started with.
+    completion_home_word: String,
+    // How the completion menu is shown and driven.
+    menu_style: MenuStyle,
 
     // Show autosuggestions based on history
     show_autosuggestions: bool,
@@ -154,6 +159,8 @@ impl<'a> Editor<'a> {
             cur_history_loc: None,
             history,
             show_completions_hint: None,
+            completion_home_word: String::new(),
+            menu_style: MenuStyle::default(),
             show_autosuggestions: true,
             term,
             reverse_search: false,
@@ -344,8 +351,15 @@ impl<'a> Editor<'a> {
         }
         self.clear_search();
         if self.show_completions_hint.is_some() {
-            self.show_completions_hint = None;
-            self.display_term()?;
+            // The menu is open: Enter accepts the highlighted candidate (the
+            // line is not run, the user presses Enter again to execute it).
+            match self.menu_style {
+                MenuStyle::InlineList => self.accept_completion()?,
+                MenuStyle::MenuComplete => {
+                    self.show_completions_hint = None;
+                    self.display_term()?;
+                }
+            }
             return Ok(Enter::Other);
         }
 
@@ -489,25 +503,68 @@ impl<'a> Editor<'a> {
         self.show_completions_hint = None;
     }
 
+    /// Set how the completion menu is shown and driven (see [`MenuStyle`]).
+    pub fn set_menu_style(&mut self, style: MenuStyle) {
+        self.menu_style = style;
+    }
+
+    /// True while a completion menu is open.
+    pub fn completion_menu_open(&self) -> bool {
+        self.show_completions_hint.is_some()
+    }
+
+    /// The current [`MenuStyle`].
+    pub fn menu_style(&self) -> MenuStyle {
+        self.menu_style
+    }
+
+    /// The completion key (Tab).  With no menu open it gets the candidates and
+    /// either inserts (none, one, or a common prefix that extends the word) or
+    /// opens the menu; with a menu open it moves the highlight (InlineList) or
+    /// cycles the word (MenuComplete).
     pub fn complete(&mut self, handler: &mut dyn Completer) -> io::Result<()> {
         handler.on_event(Event::new(self, EventKind::BeforeComplete));
 
+        if self.menu_style == MenuStyle::MenuComplete {
+            return self.complete_menu_complete(handler);
+        }
+
+        if let Some((completions, i)) = self.show_completions_hint.take() {
+            // The menu is open: move the highlight forward (wrapping).
+            let next = i.map_or(0, |i| (i + 1) % completions.len());
+            self.show_completions_hint = Some((completions, Some(next)));
+            return self.display_term();
+        }
+
+        self.open_or_insert_completion(handler)
+    }
+
+    /// [`MenuStyle::MenuComplete`]: with a menu open, replace the word with the
+    /// next candidate (wrapping); otherwise open or insert as [`Editor::complete`].
+    fn complete_menu_complete(&mut self, handler: &mut dyn Completer) -> io::Result<()> {
         if let Some((completions, i_in)) = self.show_completions_hint.take() {
             let i = i_in.map_or(0, |i| (i + 1) % completions.len());
 
             match i_in {
-                Some(x) if cur_buf!(self) == &Buffer::from(&completions[x][..]) => {
+                Some(x) if cur_buf!(self) == &Buffer::from(completions[x].text.as_str()) => {
                     self.cursor.reset(cur_buf_mut!(self));
                 }
                 _ => self.delete_word_before_cursor_no_display(),
             }
             self.cursor
-                .insert_str_after_cursor(cur_buf_mut!(self), &completions[i]);
+                .insert_str_after_cursor(cur_buf_mut!(self), &completions[i].text);
 
             self.show_completions_hint = Some((completions, Some(i)));
             return self.display_term();
         }
 
+        self.open_or_insert_completion(handler)
+    }
+
+    /// Get the candidates for the word before the cursor and insert (none, one,
+    /// or a common prefix that extends the word) or open the menu with the
+    /// first candidate highlighted.
+    fn open_or_insert_completion(&mut self, handler: &mut dyn Completer) -> io::Result<()> {
         let (word, completions) = {
             let word_range = self.get_word_before_cursor(false);
             let buf = cur_buf_mut!(self);
@@ -518,10 +575,13 @@ impl<'a> Editor<'a> {
             };
 
             let mut completions = handler.completions(word);
-            completions.sort();
-            completions.dedup();
+            completions.sort_by(|a, b| a.text.cmp(&b.text));
+            completions.dedup_by(|a, b| a.text == b.text);
             (word, completions)
         };
+        // Remember the word this completion is for: backspacing back over the
+        // filter returns the menu to it (see refilter_completion).
+        self.completion_home_word = word.to_string();
 
         if completions.is_empty() {
             // Do nothing.
@@ -530,12 +590,12 @@ impl<'a> Editor<'a> {
         } else if completions.len() == 1 {
             self.show_completions_hint = None;
             self.delete_word_before_cursor_no_display();
-            self.insert_str_after_cursor(completions[0].as_ref())
+            self.insert_str_after_cursor(completions[0].text.as_ref())
         } else {
             let common_prefix = util::find_longest_common_prefix(
                 &completions
                     .iter()
-                    .map(|x| x.chars().collect())
+                    .map(|x| x.text.chars().collect())
                     .collect::<Vec<Vec<char>>>()[..],
             );
 
@@ -548,11 +608,99 @@ impl<'a> Editor<'a> {
                 }
             }
 
-            self.show_completions_hint = Some((completions, None));
+            // Open the menu.  InlineList highlights the first candidate; the
+            // MenuComplete cycle starts with no highlight (its first step
+            // inserts the first candidate).
+            let initial = match self.menu_style {
+                MenuStyle::InlineList => Some(0),
+                MenuStyle::MenuComplete => None,
+            };
+            self.show_completions_hint = Some((completions, initial));
             self.display_term()?;
 
             Ok(())
         }
+    }
+
+    /// Move the highlight by `delta` candidates (wrapping) and redraw the menu.
+    /// Does nothing if no menu is open.
+    pub fn move_completion(&mut self, delta: isize) -> io::Result<()> {
+        if let Some((completions, i)) = self.show_completions_hint.as_mut() {
+            let len = completions.len() as isize;
+            let cur = (*i).unwrap_or(0) as isize;
+            let next = ((cur + delta) % len + len) % len;
+            *i = Some(next as usize);
+            self.display_term()
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Insert the highlighted candidate (replacing the word being completed),
+    /// close the menu and redraw.  This does not end the line: the caller still
+    /// has to send Enter to run it.
+    pub fn accept_completion(&mut self) -> io::Result<()> {
+        if let Some((completions, i)) = self.show_completions_hint.take() {
+            let i = i.unwrap_or(0);
+            self.delete_word_before_cursor_no_display();
+            self.insert_str_after_cursor(completions[i].text.as_ref())?;
+            self.display_term()
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Close the menu without changing the line.
+    pub fn close_completion(&mut self) -> io::Result<()> {
+        if self.show_completions_hint.take().is_some() {
+            self.display_term()
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Re-query the completer for the word before the cursor and refresh the
+    /// open menu, so typing narrows the list and backspace widens it again
+    /// (live filtering).  The first candidate is highlighted.  Backspacing back
+    /// over everything returns the menu to the one it started with (the full
+    /// list, when it was opened on an empty word); otherwise the menu closes
+    /// when there is no word or nothing matches.  Does nothing if no menu is
+    /// open.  Only meaningful for [`MenuStyle::InlineList`].
+    pub fn refilter_completion(&mut self, handler: &mut dyn Completer) -> io::Result<()> {
+        if self.show_completions_hint.is_none() {
+            return Ok(());
+        }
+        let completions = match self.get_word_before_cursor(false) {
+            Some((start, end)) => {
+                // Copy the word out so the buffer borrow ends before the
+                // completer (and the menu below) is touched.
+                let word = {
+                    let buf = cur_buf!(self);
+                    buf.range_graphemes(start, end).slice().to_string()
+                };
+                let mut completions = handler.completions(word.as_str());
+                completions.sort_by(|a, b| a.text.cmp(&b.text));
+                completions.dedup_by(|a, b| a.text == b.text);
+                completions
+            }
+            // No word before the cursor.  On an empty buffer that was opened on
+            // an empty word, backing over everything returns to the menu it
+            // started with (the full list); otherwise (a word finished with a
+            // space, or backing over a non-empty word) close.
+            None if cur_buf!(self).is_empty() && self.completion_home_word.is_empty() => {
+                let mut completions = handler.completions("");
+                completions.sort_by(|a, b| a.text.cmp(&b.text));
+                completions.dedup_by(|a, b| a.text == b.text);
+                completions
+            }
+            None => Vec::new(),
+        };
+        if completions.is_empty() {
+            self.show_completions_hint = None;
+            return self.display_term();
+        }
+        self.show_completions_hint = Some((completions, Some(0)));
+        self.display_term()
     }
 
     fn get_word_before_cursor(&self, ignore_space_before_cursor: bool) -> Option<(usize, usize)> {
@@ -1584,34 +1732,31 @@ mod tests {
         {
             let mut ed = new_editor(&mut out, &mut history, &mut buf, &rules);
             ed.insert_str_after_cursor("a").unwrap();
-            // Common prefix.
+            // Common prefix of "apple" and "apricot" ("banana" does not match).
             ed.complete(&mut completer).unwrap();
             assert_eq!(ed.current_buffer().to_string(), "ap");
-            // Show the list.
+            // The list opens with the first candidate highlighted; the buffer
+            // is unchanged (the selection is independent of the text).
             ed.complete(&mut completer).unwrap();
+            assert!(ed.completion_menu_open());
             assert_eq!(ed.current_buffer().to_string(), "ap");
-            // Cycle through them.
-            ed.complete(&mut completer).unwrap();
-            assert_eq!(ed.current_buffer().to_string(), "apple");
-            ed.complete(&mut completer).unwrap();
-            assert_eq!(ed.current_buffer().to_string(), "apricot");
-            ed.complete(&mut completer).unwrap();
-            assert_eq!(ed.current_buffer().to_string(), "apple");
-            // Enter closes the list without finishing the line.
+            // Moving the highlight does not change the text.
+            ed.move_completion(1).unwrap();
+            assert_eq!(ed.current_buffer().to_string(), "ap");
+            // Enter accepts the highlighted candidate ("apricot") and closes
+            // the menu without finishing the line.
             assert!(!ed.handle_newline().unwrap());
+            assert!(!ed.completion_menu_open());
+            assert_eq!(ed.current_buffer().to_string(), "apricot");
+            // The line is finished by a second Enter.
             ed.finish_line().unwrap();
         }
         let s = String::from_utf8_lossy(&out).into_owned();
-        assert!(s.contains("apple    apricot\r\n$ ap"), "{:?}", s);
-        // Each cycle redraws once: up past the list row and redraw it.
-        assert!(
-            s.contains("\x1B[1A\r\x1B[J\x1B[38;5;0m\x1B[48;5;7mapple"),
-            "{:?}",
-            s
-        );
+        // The list was shown below the line.
+        assert!(s.contains("apple") && s.contains("apricot"), "{:?}", s);
+        // The accepted candidate is in the line.
         let last = last_redraw(&out);
-        assert!(!last.contains("apricot"), "{:?}", last);
-        assert!(last.ends_with("\r\n"));
+        assert!(last.contains("apricot"), "{:?}", last);
     }
 
     #[test]
@@ -1629,6 +1774,227 @@ mod tests {
         ed.insert_str_after_cursor(" x").unwrap();
         ed.complete(&mut completer).unwrap();
         assert_eq!(String::from(ed), "eat banana x");
+    }
+
+    #[test]
+    fn test_single_completion_with_description_inserts() {
+        // A single candidate inserts immediately, even with a description.
+        let mut out = Vec::new();
+        let mut history = History::new();
+        let mut buf = String::new();
+        let rules = DefaultEditorRules::default();
+        struct One;
+        impl crate::Completer for One {
+            fn completions(&mut self, start: &str) -> Vec<crate::Candidate> {
+                if "banana".starts_with(start) {
+                    vec![crate::Candidate::described("banana", "a yellow fruit")]
+                } else {
+                    vec![]
+                }
+            }
+        }
+        let mut ed = new_editor(&mut out, &mut history, &mut buf, &rules);
+        ed.insert_str_after_cursor("eat ba").unwrap();
+        let mut c = One;
+        ed.complete(&mut c).unwrap();
+        assert_eq!(ed.current_buffer().to_string(), "eat banana");
+        assert!(!ed.completion_menu_open());
+    }
+
+    #[test]
+    fn test_completion_menu_move_wrap_accept() {
+        let mut out = Vec::new();
+        let mut history = History::new();
+        let mut buf = String::new();
+        let rules = DefaultEditorRules::default();
+        let mut completer = crate::BasicCompleter::new(vec!["apple", "apricot", "avocado"]);
+        let mut ed = new_editor(&mut out, &mut history, &mut buf, &rules);
+        ed.insert_str_after_cursor("a").unwrap();
+        ed.complete(&mut completer).unwrap();
+        assert!(ed.completion_menu_open());
+        // Forward then backward wraps (0 -> 1 -> 2 -> 0 -> 2).
+        ed.move_completion(1).unwrap();
+        ed.move_completion(1).unwrap();
+        ed.move_completion(1).unwrap();
+        ed.move_completion(-1).unwrap();
+        ed.accept_completion().unwrap();
+        assert!(!ed.completion_menu_open());
+        assert_eq!(ed.current_buffer().to_string(), "avocado");
+    }
+
+    #[test]
+    fn test_completion_menu_close_without_inserting() {
+        let mut out = Vec::new();
+        let mut history = History::new();
+        let mut buf = String::new();
+        let rules = DefaultEditorRules::default();
+        let mut completer = crate::BasicCompleter::new(vec!["apple", "apricot", "avocado"]);
+        let mut ed = new_editor(&mut out, &mut history, &mut buf, &rules);
+        ed.insert_str_after_cursor("a").unwrap();
+        ed.complete(&mut completer).unwrap();
+        assert!(ed.completion_menu_open());
+        ed.close_completion().unwrap();
+        assert!(!ed.completion_menu_open());
+        // The line is unchanged.
+        assert_eq!(ed.current_buffer().to_string(), "a");
+    }
+
+    #[test]
+    fn test_refilter_narrows_to_matching_candidates() {
+        // refilter re-queries with the new word, so accepting takes a candidate
+        // that matches the typed prefix (not one from the list before typing).
+        let mut out = Vec::new();
+        let mut history = History::new();
+        let mut buf = String::new();
+        let rules = DefaultEditorRules::default();
+        let mut completer = crate::BasicCompleter::new(vec!["apple", "avocado"]);
+        let mut ed = new_editor(&mut out, &mut history, &mut buf, &rules);
+        ed.insert_str_after_cursor("a").unwrap();
+        ed.complete(&mut completer).unwrap(); // menu [apple, avocado], highlight apple
+        assert!(ed.completion_menu_open());
+        // Type "v": refilter narrows to [avocado]; accepting now takes avocado
+        // (without the refilter the highlight still points at "apple").
+        ed.insert_str_after_cursor("v").unwrap();
+        ed.refilter_completion(&mut completer).unwrap();
+        assert!(ed.completion_menu_open());
+        ed.accept_completion().unwrap();
+        assert_eq!(ed.current_buffer().to_string(), "avocado");
+    }
+
+    #[test]
+    fn test_refilter_back_to_empty_restores_the_start_menu() {
+        // A menu opened on an empty word (Tab on an empty line): filtering then
+        // backspacing back over everything returns to the full list, not closes.
+        let mut out = Vec::new();
+        let mut history = History::new();
+        let mut buf = String::new();
+        let rules = DefaultEditorRules::default();
+        let mut completer = crate::BasicCompleter::new(vec!["apple", "avocado", "banana"]);
+        let mut ed = new_editor(&mut out, &mut history, &mut buf, &rules);
+        ed.complete(&mut completer).unwrap(); // Tab on empty -> full list
+        assert!(ed.completion_menu_open());
+        // Filter down to a single candidate ("av" -> [avocado]).
+        ed.insert_str_after_cursor("av").unwrap();
+        ed.refilter_completion(&mut completer).unwrap();
+        assert!(ed.completion_menu_open());
+        // Backspace back over everything: the menu returns to the full list.
+        ed.delete_before_cursor().unwrap();
+        ed.refilter_completion(&mut completer).unwrap();
+        ed.delete_before_cursor().unwrap();
+        ed.refilter_completion(&mut completer).unwrap();
+        assert!(ed.completion_menu_open());
+        assert_eq!(ed.current_buffer().to_string(), "");
+        // The restored list is the full one (first candidate "apple", not the
+        // filtered "avocado").
+        ed.accept_completion().unwrap();
+        assert_eq!(ed.current_buffer().to_string(), "apple");
+    }
+
+    #[test]
+    fn test_refilter_back_over_a_word_closes_at_empty() {
+        // A menu opened on a non-empty word: backspacing back over everything
+        // (past the word to an empty buffer) closes the menu, after returning to
+        // the menu it started with at the word.
+        let mut out = Vec::new();
+        let mut history = History::new();
+        let mut buf = String::new();
+        let rules = DefaultEditorRules::default();
+        let mut completer = crate::BasicCompleter::new(vec!["apple", "avocado"]);
+        let mut ed = new_editor(&mut out, &mut history, &mut buf, &rules);
+        ed.insert_str_after_cursor("a").unwrap();
+        ed.complete(&mut completer).unwrap(); // menu [apple, avocado]
+        ed.insert_str_after_cursor("v").unwrap();
+        ed.refilter_completion(&mut completer).unwrap(); // [avocado]
+        // Back to the word: the menu it started with.
+        ed.delete_before_cursor().unwrap();
+        ed.refilter_completion(&mut completer).unwrap();
+        assert!(ed.completion_menu_open());
+        // One more backspace (to empty) closes it.
+        ed.delete_before_cursor().unwrap();
+        ed.refilter_completion(&mut completer).unwrap();
+        assert!(!ed.completion_menu_open());
+        assert_eq!(ed.current_buffer().to_string(), "");
+    }
+
+    #[test]
+    fn test_refilter_space_closes() {
+        // Typing a space finishes the word and closes the menu, even when the
+        // menu was opened on an empty word.
+        let mut out = Vec::new();
+        let mut history = History::new();
+        let mut buf = String::new();
+        let rules = DefaultEditorRules::default();
+        let mut completer = crate::BasicCompleter::new(vec!["apple", "banana"]);
+        let mut ed = new_editor(&mut out, &mut history, &mut buf, &rules);
+        ed.complete(&mut completer).unwrap(); // Tab on empty -> full list (home "")
+        assert!(ed.completion_menu_open());
+        ed.insert_str_after_cursor(" ").unwrap();
+        ed.refilter_completion(&mut completer).unwrap();
+        assert!(!ed.completion_menu_open());
+    }
+
+    #[test]
+    fn test_refilter_updates_the_rendered_list() {
+        // The redraw after refilter shows the filtered candidate and not the
+        // one that no longer matches.
+        let mut out = Vec::new();
+        let mut history = History::new();
+        let mut buf = String::new();
+        let rules = DefaultEditorRules::default();
+        let mut completer = crate::BasicCompleter::new(vec!["apple", "avocado"]);
+        {
+            let mut ed = new_editor(&mut out, &mut history, &mut buf, &rules);
+            ed.insert_str_after_cursor("a").unwrap();
+            ed.complete(&mut completer).unwrap(); // menu [apple, avocado]
+            ed.insert_str_after_cursor("v").unwrap();
+            ed.refilter_completion(&mut completer).unwrap(); // -> [avocado]
+        }
+        let last = last_redraw(&out);
+        assert!(last.contains("avocado"), "{:?}", last);
+        assert!(!last.contains("apple"), "{:?}", last);
+    }
+
+    #[test]
+    fn test_refilter_closes_on_no_match() {
+        let mut out = Vec::new();
+        let mut history = History::new();
+        let mut buf = String::new();
+        let rules = DefaultEditorRules::default();
+        let mut completer = crate::BasicCompleter::new(vec!["apple", "avocado"]);
+        let mut ed = new_editor(&mut out, &mut history, &mut buf, &rules);
+        ed.insert_str_after_cursor("a").unwrap();
+        ed.complete(&mut completer).unwrap(); // menu [apple, avocado]
+        assert!(ed.completion_menu_open());
+        // A char that matches nothing closes the menu; the line keeps the input.
+        ed.insert_str_after_cursor("z").unwrap();
+        ed.refilter_completion(&mut completer).unwrap();
+        assert!(!ed.completion_menu_open());
+        assert_eq!(ed.current_buffer().to_string(), "az");
+    }
+
+    #[test]
+    fn test_menu_complete_style_cycles() {
+        let mut out = Vec::new();
+        let mut history = History::new();
+        let mut buf = String::new();
+        let rules = DefaultEditorRules::default();
+        let mut completer = crate::BasicCompleter::new(vec!["apple", "apricot"]);
+        let mut ed = new_editor(&mut out, &mut history, &mut buf, &rules);
+        ed.set_menu_style(crate::MenuStyle::MenuComplete);
+        ed.insert_str_after_cursor("a").unwrap();
+        // Common prefix.
+        ed.complete(&mut completer).unwrap();
+        assert_eq!(ed.current_buffer().to_string(), "ap");
+        // The menu opens (no highlight).
+        ed.complete(&mut completer).unwrap();
+        assert!(ed.completion_menu_open());
+        // Cycling replaces the word with each candidate in turn, wrapping.
+        ed.complete(&mut completer).unwrap();
+        assert_eq!(ed.current_buffer().to_string(), "apple");
+        ed.complete(&mut completer).unwrap();
+        assert_eq!(ed.current_buffer().to_string(), "apricot");
+        ed.complete(&mut completer).unwrap();
+        assert_eq!(ed.current_buffer().to_string(), "apple");
     }
 
     #[test]

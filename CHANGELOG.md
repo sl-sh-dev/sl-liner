@@ -1,5 +1,61 @@
 # Changelog
 
+## 0.9.0
+
+Rich line completion: a candidate can carry a description, kind, group and
+icon, shown alongside the text, and the completion list is an inline menu with
+a movable highlight.  **This changes the `Completer` trait and the default Tab
+behavior, so downstream implementors must update** (there is no deprecated
+`Vec<String>` bridge; sl-liner is version-pinned, so a breaking change is a
+minor bump).
+
+### Added
+
+- `Candidate { text, desc, kind, group, icon }`: one completion candidate.
+  `text` is inserted into the line; `desc` is a description shown in an aligned
+  column; `kind` is a coarse class (`Kind`: Command, Builtin, Alias, Function,
+  Keyword, Variable, File, Dir, Symlink, Option, Hostname, User, Group, Signal,
+  Other); `group` is a section heading and `icon` a glyph.  Constructors
+  `Candidate::new`, `Candidate::described`, and `From<String>` / `From<&str>`.
+- `MenuStyle { InlineList, MenuComplete }` and `Editor::set_menu_style()`.
+  `InlineList` (the default) shows an inline menu below the prompt: Tab / Down
+  / Ctrl-N move the highlight forward, Shift-Tab / Up / Ctrl-P backward, Enter
+  (or Right) accepts the highlighted candidate without running the line (a
+  second Enter runs it), Esc / Ctrl-G closes without inserting, and typing
+  narrows the list to the word before the cursor (backspace widens it again).
+  A single candidate still inserts immediately.  `MenuComplete` keeps the
+  previous behavior (each Tab cycles the word in place).
+- `Editor::completion_menu_open()`, `move_completion()`, `accept_completion()`,
+  `close_completion()` and `refilter_completion()`.
+- A description renders in a left-aligned column when any candidate has one;
+  the packed multi-column grid is kept for plain completions (no description,
+  no icon).  `FilenameCompleter` sets `kind` (File / Dir / Symlink).
+
+### Changed
+
+- **Breaking:** `Completer::completions` returns `Vec<Candidate>` instead of
+  `Vec<String>`.  Update every implementor (the built-ins, examples and doc
+  examples are updated here).
+- The default Tab behavior is now the `InlineList` menu (move the highlight,
+  accept with Enter) instead of cycling the word in place on each Tab.  Set
+  `MenuStyle::MenuComplete` for the old behavior.
+- The highlighted completion is rendered with reverse video (which inverts the
+  terminal's own colors, respecting the theme) instead of a fixed black on
+  white.
+- With the `InlineList` menu open, typing narrows the list to the word before
+  the cursor and backspace widens it again (the menu used to close on the next
+  key).  Backspacing back over everything returns the menu to the one it started
+  with, and only the next backspace (or Esc / Ctrl-G) closes it; typing a space
+  still closes it.  Only printable characters and Backspace filter; the other
+  keys still close the menu.
+
+### Notes
+
+- The vi menu keys `j` / `k` / `l` are shelved (not planned).  Binding them was
+  too much overloading of the menu and not really needed: Tab / arrows plus
+  type-to-filter keep the hand on the home row.  In vi normal mode arrows,
+  Enter and Esc / Ctrl-G still drive the menu.
+
 ## 0.8.0
 
 Maintenance release: modernized the crate, trimmed dependencies and fixed a
